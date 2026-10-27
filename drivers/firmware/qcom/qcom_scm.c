@@ -1056,6 +1056,16 @@ bool qcom_scm_pas_supported(u32 pas_id)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_pas_supported);
 
+static int __qcom_scm_pas_mem_protect_video_var(struct device *dev,
+						u32 cp_start, u32 cp_size,
+						u32 cp_nonpixel_start,
+						u32 cp_nonpixel_size)
+{
+	return qcom_scm_mem_protect_video_var(cp_start, cp_size,
+					      cp_nonpixel_start,
+					      cp_nonpixel_size);
+}
+
 static struct qcom_pas_ops qcom_pas_ops_scm = {
 	.drv_name		= "qcom_scm",
 	.supported		= __qcom_scm_pas_supported,
@@ -1066,6 +1076,7 @@ static struct qcom_pas_ops qcom_pas_ops_scm = {
 	.prepare_and_auth_reset	= __qcom_scm_pas_prepare_and_auth_reset,
 	.set_remote_state	= __qcom_scm_pas_set_remote_state,
 	.shutdown		= __qcom_scm_pas_shutdown,
+	.mem_protect_video_var	= __qcom_scm_pas_mem_protect_video_var,
 	.metadata_release	= __qcom_scm_pas_metadata_release,
 };
 
