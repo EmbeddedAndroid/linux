@@ -297,6 +297,16 @@ struct tee_shm *tee_shm_alloc_dma_mem(struct tee_context *ctx,
 	if (!page)
 		goto err_put_teedev;
 
+	/*
+	 * The TEE may access the pages through a secure alias and a
+	 * dma-coherent device through the non-secure one: clean the
+	 * zeroing to memory and drop the non-secure lines.
+	 */
+	dma_sync_single_for_device(&teedev->dev, dma_addr,
+				   page_count * PAGE_SIZE, DMA_BIDIRECTIONAL);
+	dma_sync_single_for_cpu(&teedev->dev, dma_addr,
+				page_count * PAGE_SIZE, DMA_BIDIRECTIONAL);
+
 	dma_mem = kzalloc_obj(*dma_mem);
 	if (!dma_mem)
 		goto err_free_pages;
