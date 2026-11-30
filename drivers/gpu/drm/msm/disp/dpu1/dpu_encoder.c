@@ -2594,6 +2594,12 @@ static int dpu_encoder_virt_add_phys_encs(
 	return 0;
 }
 
+static bool dpu_encoder_cwb_capable(int encoder_type)
+{
+	return encoder_type == DRM_MODE_ENCODER_DSI ||
+	       encoder_type == DRM_MODE_ENCODER_TMDS;
+}
+
 /**
  * dpu_encoder_get_clones - Calculate the possible_clones for DPU encoder
  * @drm_enc:        DRM encoder pointer
@@ -2606,10 +2612,10 @@ uint32_t dpu_encoder_get_clones(struct drm_encoder *drm_enc)
 	uint32_t clone_mask = drm_encoder_mask(drm_enc);
 
 	/*
-	 * Set writeback as possible clones of real-time DSI encoders and vice
-	 * versa
+	 * Set writeback as possible clones of real-time DSI and HDMI encoders
+	 * and vice versa
 	 *
-	 * Writeback encoders can't be clones of each other and DSI
+	 * Writeback encoders can't be clones of each other and real-time
 	 * encoders can't be clones of each other.
 	 *
 	 * TODO: Add DP encoders as valid possible clones for writeback encoders
@@ -2617,9 +2623,9 @@ uint32_t dpu_encoder_get_clones(struct drm_encoder *drm_enc)
 	 */
 	drm_for_each_encoder(curr, drm_enc->dev) {
 		if ((type == DRM_MODE_ENCODER_VIRTUAL &&
-		    curr->encoder_type == DRM_MODE_ENCODER_DSI) ||
-		    (type == DRM_MODE_ENCODER_DSI &&
-		    curr->encoder_type == DRM_MODE_ENCODER_VIRTUAL))
+		     dpu_encoder_cwb_capable(curr->encoder_type)) ||
+		    (dpu_encoder_cwb_capable(type) &&
+		     curr->encoder_type == DRM_MODE_ENCODER_VIRTUAL))
 			clone_mask |= drm_encoder_mask(curr);
 	}
 
