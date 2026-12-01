@@ -1310,7 +1310,8 @@
 			clock-names = "m-ahb",
 				      "s-ahb";
 
-			iommus = <&apps_smmu 0xa3 0x0>;
+			iommus = <&apps_smmu 0xa0 0x0>,
+				 <&apps_smmu 0xa3 0x0>;
 
 			#address-cells = <2>;
 			#size-cells = <2>;
