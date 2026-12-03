@@ -92,6 +92,13 @@ Optional properties:
   tagging DMA transactions with an address space identifier. By default,
   this is 0, which means that the device only has one address space.
 
+- iommu-protected: When present, the master emits the ID in "iommus" only
+  for traffic that carries protected content: a video codec's or camera's
+  content protection stream, the protected fetch of a display controller.
+  The node must have exactly one "iommus" entry. The property holds
+  whatever the node's status: the stream belongs to the secure world even
+  when the device is disabled.
+
 - dma-can-stall: When present, the master can wait for a transaction to
   complete for an indefinite amount of time. Upon translation fault some
   IOMMUs, instead of aborting the translation immediately, may first
