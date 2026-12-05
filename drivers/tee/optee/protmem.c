@@ -193,15 +193,55 @@ static void pool_op_dyn_destroy_pool(struct tee_protmem_pool *pool)
 {
 	struct optee_protmem_dyn_pool *rp = to_protmem_dyn_pool(pool);
 
+	/*
+	 * A buffer a device may still reach was never freed: it stays lent.
+	 * Leak the tee_shm but drop its context and device references, or
+	 * tee_device_unregister waits for them forever.
+	 */
+	if (rp->gen_pool) {
+		struct tee_shm *shm = rp->protmem;
+		struct tee_device *teedev = shm->ctx->teedev;
+
+		pr_warn("leaking %zu bytes still granted at %pa\n",
+			shm->size, &shm->paddr);
+		teedev_ctx_put(shm->ctx);
+		tee_device_put(teedev);
+	}
+
 	mutex_destroy(&rp->mutex);
 	kfree(rp);
 }
 
-static struct tee_protmem_pool_ops protmem_pool_ops_dyn = {
+static int protmem_pool_op_dyn_grant(struct tee_protmem_pool *pool,
+				     struct device *dev, struct sg_table *sgt,
+				     dma_addr_t *dev_addr, u64 *cookie)
+{
+	return optee_devperm_grant(to_protmem_dyn_pool(pool)->optee, dev, sgt,
+				   dev_addr, cookie);
+}
+
+static int protmem_pool_op_dyn_revoke(struct tee_protmem_pool *pool,
+				      struct device *dev, u64 cookie)
+{
+	return optee_devperm_revoke(to_protmem_dyn_pool(pool)->optee, dev,
+				    cookie);
+}
+
+static const struct tee_protmem_pool_ops protmem_pool_ops_dyn = {
 	.alloc = protmem_pool_op_dyn_alloc,
 	.free = protmem_pool_op_dyn_free,
 	.update_shm = protmem_pool_op_dyn_update_shm,
 	.destroy_pool = pool_op_dyn_destroy_pool,
+};
+
+/* With the device permissions pseudo TA: devices only get grants */
+static const struct tee_protmem_pool_ops protmem_pool_ops_dyn_grant = {
+	.alloc = protmem_pool_op_dyn_alloc,
+	.free = protmem_pool_op_dyn_free,
+	.update_shm = protmem_pool_op_dyn_update_shm,
+	.destroy_pool = pool_op_dyn_destroy_pool,
+	.grant = protmem_pool_op_dyn_grant,
+	.revoke = protmem_pool_op_dyn_revoke,
 };
 
 static int get_protmem_config(struct optee *optee, u32 use_case,
@@ -320,7 +360,14 @@ struct tee_protmem_pool *optee_protmem_alloc_dyn_pool(struct optee *optee,
 	if (rc)
 		goto err_kfree_eps;
 
-	rp->pool.ops = &protmem_pool_ops_dyn;
+	if (!optee->devperm) {
+		rc = optee_devperm_init(optee);
+		if (rc)
+			goto err_kfree_eps;
+	}
+
+	rp->pool.ops = optee_devperm_available(optee) ?
+		       &protmem_pool_ops_dyn_grant : &protmem_pool_ops_dyn;
 	rp->optee = optee;
 	rp->page_count = min_size / PAGE_SIZE;
 	mutex_init(&rp->mutex);
