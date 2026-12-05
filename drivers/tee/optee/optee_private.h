@@ -276,6 +276,7 @@ struct optee {
 	struct work_struct scan_bus_work;
 	struct work_struct rpmb_scan_bus_work;
 	struct optee_revision revision;
+	struct optee_devperm *devperm;
 };
 
 struct optee_session {
@@ -325,6 +326,13 @@ void optee_supp_uninit(struct optee_supp *supp);
 void optee_supp_release(struct optee_supp *supp);
 struct tee_protmem_pool *optee_protmem_alloc_dyn_pool(struct optee *optee,
 						      enum tee_dma_heap_id id);
+int optee_devperm_init(struct optee *optee);
+void optee_devperm_uninit(struct optee *optee);
+void optee_devperm_free(struct optee *optee);
+bool optee_devperm_available(struct optee *optee);
+int optee_devperm_grant(struct optee *optee, struct device *dev,
+			struct sg_table *sgt, dma_addr_t *dev_addr, u64 *cookie);
+int optee_devperm_revoke(struct optee *optee, struct device *dev, u64 cookie);
 
 int optee_supp_recv(struct tee_context *ctx, u32 *func, u32 *num_params,
 		    struct tee_param *param);

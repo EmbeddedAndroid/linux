@@ -1185,6 +1185,7 @@ static int optee_ffa_probe(struct ffa_device *ffa_dev)
 	return 0;
 
 err_unregister_devices:
+	optee_devperm_uninit(optee);
 	optee_unregister_devices();
 	if (optee->ffa.bottom_half_value != U32_MAX)
 		notif_ops->notify_relinquish(ffa_dev,
@@ -1203,6 +1204,7 @@ err_unreg_supp_teedev:
 	tee_device_unregister(optee->supp_teedev);
 err_unreg_teedev:
 	tee_device_unregister(optee->teedev);
+	optee_devperm_free(optee);
 err_free_shm_pool:
 	tee_shm_pool_free(pool);
 err_free_optee:

@@ -1928,6 +1928,7 @@ static int optee_probe(struct platform_device *pdev)
 	return 0;
 
 err_disable_shm_cache:
+	optee_devperm_uninit(optee);
 	if (!optee->rpc_param_count)
 		optee_disable_shm_cache(optee);
 	optee_smc_notif_uninit_irq(optee);
@@ -1945,6 +1946,7 @@ err_supp_uninit:
 	tee_device_unregister(optee->supp_teedev);
 err_unreg_teedev:
 	tee_device_unregister(optee->teedev);
+	optee_devperm_free(optee);
 err_free_optee:
 	kfree(optee);
 err_free_shm_pool:
