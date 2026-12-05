@@ -195,6 +195,7 @@ void optee_release_supp(struct tee_context *ctx)
 
 void optee_remove_common(struct optee *optee)
 {
+	optee_devperm_uninit(optee);
 	blocking_notifier_chain_unregister(&optee_rpmb_intf_added,
 					   &optee->rpmb_intf);
 	cancel_work_sync(&optee->rpmb_scan_bus_work);
@@ -210,6 +211,7 @@ void optee_remove_common(struct optee *optee)
 	 */
 	tee_device_unregister(optee->supp_teedev);
 	tee_device_unregister(optee->teedev);
+	optee_devperm_free(optee);
 
 	tee_shm_pool_free(optee->pool);
 	optee_supp_uninit(&optee->supp);
