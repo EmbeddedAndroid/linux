@@ -45,6 +45,14 @@ enum iris_vcodec_core_id {
 struct qcom_ubwc_cfg_data;
 struct dentry;
 
+/* Secure context banks, from the secure-* subnodes */
+enum iris_secure_cb {
+	IRIS_SECURE_CB_BITSTREAM,
+	IRIS_SECURE_CB_PIXEL,
+	IRIS_SECURE_CB_NON_PIXEL,
+	IRIS_SECURE_CB_MAX,
+};
+
 /**
  * struct iris_core - holds core parameters valid for all instances
  *
@@ -52,6 +60,7 @@ struct dentry;
  * @np_dev: reference to non-pixel device structure
  * @p_dev: reference to pixel device structure
  * @fw_dev: reference to firmware device structure
+ * @sec_dev: devices of the secure context banks, NULL when absent
  * @pas_ctx: PAS context for authenticated firmware load and shutdown
  * @reg_base: IO memory base address
  * @irq: iris irq
@@ -107,6 +116,7 @@ struct iris_core {
 	struct device				*np_dev;
 	struct device				*p_dev;
 	struct device				*fw_dev;
+	struct device				*sec_dev[IRIS_SECURE_CB_MAX];
 	struct qcom_pas_context			*pas_ctx;
 	void __iomem				*reg_base;
 	int					irq;

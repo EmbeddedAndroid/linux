@@ -256,6 +256,9 @@ struct iris_firmware_data {
 
 	u32 core_arch;
 
+	/* The firmware runs secure sessions (HFI_PROP_SECURE) */
+	bool secure_sessions;
+
 	const struct platform_inst_fw_cap *inst_fw_caps_dec;
 	u32 inst_fw_caps_dec_size;
 	const struct platform_inst_fw_cap *inst_fw_caps_enc;
