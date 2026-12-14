@@ -3,9 +3,11 @@
  * Copyright (c) 2025, Linaro Limited
  */
 
+#include <kunit/static_stub.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <linux/genalloc.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -30,11 +32,18 @@ struct tee_heap_buffer {
 	size_t size;
 	size_t offs;
 	struct sg_table table;
+	/* A device may still reach the buffer: never give it back */
+	bool revoke_failed;
 };
 
 struct tee_heap_attachment {
 	struct sg_table table;
 	struct device *dev;
+	/* Granted by the secure world: no DMA API mapping */
+	bool granted;
+	dma_addr_t dev_addr;
+	size_t size;
+	u64 cookie;
 };
 
 struct tee_protmem_static_pool {
@@ -87,6 +96,54 @@ static int copy_sg_table(struct sg_table *dst, struct sg_table *src)
 	return 0;
 }
 
+/* The size of @sgt if it is one physically contiguous range, else 0 */
+static size_t sgt_contiguous_size(struct sg_table *sgt)
+{
+	struct scatterlist *sg;
+	phys_addr_t next = 0;
+	size_t size = 0;
+	int i;
+
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (i && sg_phys(sg) != next)
+			return 0;
+		next = sg_phys(sg) + sg->length;
+		size += sg->length;
+	}
+	return size;
+}
+
+/* Whether the secure world owns the stream of @dev */
+static bool tee_heap_dev_protected(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tee_heap_dev_protected, dev);
+
+	return device_iommu_capable(dev, IOMMU_CAP_SECURE_STREAM);
+}
+
+/*
+ * A device whose stream the secure world owns reaches the buffer only
+ * through a grant: the secure world maps it and returns the device
+ * address.
+ */
+static int tee_heap_grant(struct tee_heap_buffer *buf,
+			  struct tee_heap_attachment *a)
+{
+	struct tee_protmem_pool *pool = buf->heap->pool;
+	int ret;
+
+	if (!pool->ops->grant || !pool->ops->revoke)
+		return -EOPNOTSUPP;
+	a->size = sgt_contiguous_size(&a->table);
+	if (!a->size)
+		return -EINVAL;
+	ret = pool->ops->grant(pool, a->dev, &a->table, &a->dev_addr,
+			       &a->cookie);
+	if (!ret)
+		a->granted = true;
+	return ret;
+}
+
 static int tee_heap_attach(struct dma_buf *dmabuf,
 			   struct dma_buf_attachment *attachment)
 {
@@ -105,6 +162,16 @@ static int tee_heap_attach(struct dma_buf *dmabuf,
 	}
 
 	a->dev = attachment->dev;
+	if (tee_heap_dev_protected(a->dev)) {
+		ret = tee_heap_grant(buf, a);
+		if (ret == -EOPNOTSUPP)
+			ret = -ENODEV;
+		if (ret) {
+			sg_free_table(&a->table);
+			kfree(a);
+			return ret;
+		}
+	}
 	attachment->priv = a;
 
 	return 0;
@@ -114,7 +181,11 @@ static void tee_heap_detach(struct dma_buf *dmabuf,
 			    struct dma_buf_attachment *attachment)
 {
 	struct tee_heap_attachment *a = attachment->priv;
+	struct tee_heap_buffer *buf = dmabuf->priv;
 
+	if (a->granted &&
+	    buf->heap->pool->ops->revoke(buf->heap->pool, a->dev, a->cookie))
+		buf->revoke_failed = true;
 	sg_free_table(&a->table);
 	kfree(a);
 }
@@ -124,7 +195,23 @@ tee_heap_map_dma_buf(struct dma_buf_attachment *attachment,
 		     enum dma_data_direction direction)
 {
 	struct tee_heap_attachment *a = attachment->priv;
+	struct tee_heap_buffer *buf = attachment->dmabuf->priv;
 	int ret;
+
+	if (a->granted) {
+		sg_dma_address(a->table.sgl) = a->dev_addr;
+		sg_dma_len(a->table.sgl) = a->size;
+		a->table.nents = 1;
+		return &a->table;
+	}
+
+	/*
+	 * A pool that grants serves its memory only through grants: the
+	 * pages may still be in the host stage 2. The device's own IOMMU does
+	 * not tell, a parent can translate for it.
+	 */
+	if (buf->heap->pool->ops->grant)
+		return ERR_PTR(-EPERM);
 
 	ret = dma_map_sgtable(attachment->dev, &a->table, direction,
 			      DMA_ATTR_SKIP_CPU_SYNC);
@@ -141,6 +228,8 @@ static void tee_heap_unmap_dma_buf(struct dma_buf_attachment *attachment,
 	struct tee_heap_attachment *a = attachment->priv;
 
 	WARN_ON(&a->table != table);
+	if (a->granted)
+		return;
 
 	dma_unmap_sgtable(attachment->dev, table, direction,
 			  DMA_ATTR_SKIP_CPU_SYNC);
@@ -150,7 +239,13 @@ static void tee_heap_buf_free(struct dma_buf *dmabuf)
 {
 	struct tee_heap_buffer *buf = dmabuf->priv;
 
-	buf->heap->pool->ops->free(buf->heap->pool, &buf->table);
+	if (buf->revoke_failed) {
+		pr_err("leaking a protected buffer of %zu bytes still granted\n",
+		       buf->size);
+		sg_free_table(&buf->table);
+	} else {
+		buf->heap->pool->ops->free(buf->heap->pool, &buf->table);
+	}
 	mutex_lock(&buf->heap->mu);
 	put_tee_heap(buf->heap);
 	mutex_unlock(&buf->heap->mu);
