@@ -33,10 +33,19 @@ enum domain_type {
 
 struct qcom_ubwc_cfg_data;
 
+/* Secure context banks, from the secure-* subnodes */
+enum iris_secure_cb {
+	IRIS_SECURE_CB_BITSTREAM,
+	IRIS_SECURE_CB_PIXEL,
+	IRIS_SECURE_CB_NON_PIXEL,
+	IRIS_SECURE_CB_MAX,
+};
+
 /**
  * struct iris_core - holds core parameters valid for all instances
  *
  * @dev: reference to device structure
+ * @sec_dev: devices of the secure context banks, NULL when absent
  * @reg_base: IO memory base address
  * @irq: iris irq
  * @v4l2_dev: a holder for v4l2 device structure
@@ -85,6 +94,7 @@ struct qcom_ubwc_cfg_data;
 
 struct iris_core {
 	struct device				*dev;
+	struct device				*sec_dev[IRIS_SECURE_CB_MAX];
 	void __iomem				*reg_base;
 	int					irq;
 	struct v4l2_device			v4l2_dev;

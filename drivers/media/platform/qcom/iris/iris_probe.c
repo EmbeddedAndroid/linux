@@ -151,6 +151,32 @@ static int iris_init_resources(struct iris_core *core)
 	return iris_init_resets(core);
 }
 
+/* Optional: without them, or without an IOMMU on them, sessions are not secure */
+static void iris_init_secure_cb_devs(struct iris_core *core)
+{
+	static const char * const names[IRIS_SECURE_CB_MAX] = {
+		[IRIS_SECURE_CB_BITSTREAM]	= "secure-bitstream",
+		[IRIS_SECURE_CB_PIXEL]		= "secure-pixel",
+		[IRIS_SECURE_CB_NON_PIXEL]	= "secure-non-pixel",
+	};
+	struct device *dev;
+	int i;
+
+	for (i = 0; i < IRIS_SECURE_CB_MAX; i++) {
+		dev = iris_create_cb_dev(core, names[i]);
+		core->sec_dev[i] = IS_ERR(dev) ? NULL : dev;
+	}
+}
+
+static void iris_deinit_secure_cb_devs(struct iris_core *core)
+{
+	int i;
+
+	for (i = 0; i < IRIS_SECURE_CB_MAX; i++)
+		if (core->sec_dev[i])
+			platform_device_unregister(to_platform_device(core->sec_dev[i]));
+}
+
 static int iris_register_video_device(struct iris_core *core, enum domain_type type)
 {
 	struct video_device *vdev;
@@ -207,6 +233,8 @@ static void iris_remove(struct platform_device *pdev)
 	video_unregister_device(core->vdev_enc);
 
 	v4l2_device_unregister(&core->v4l2_dev);
+
+	iris_deinit_secure_cb_devs(core);
 
 	mutex_destroy(&core->lock);
 }
@@ -270,9 +298,11 @@ static int iris_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	iris_init_secure_cb_devs(core);
+
 	ret = v4l2_device_register(dev, &core->v4l2_dev);
 	if (ret)
-		return ret;
+		goto err_cb_deinit;
 
 	ret = iris_register_video_device(core, DECODER);
 	if (ret)
@@ -311,6 +341,8 @@ err_vdev_unreg_dec:
 	video_unregister_device(core->vdev_dec);
 err_v4l2_unreg:
 	v4l2_device_unregister(&core->v4l2_dev);
+err_cb_deinit:
+	iris_deinit_secure_cb_devs(core);
 
 	return ret;
 }
