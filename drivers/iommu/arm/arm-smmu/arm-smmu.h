@@ -395,6 +395,7 @@ struct arm_smmu_domain {
 
 struct arm_smmu_master_cfg {
 	struct arm_smmu_device		*smmu;
+	bool				prot;
 	s16				smendx[];
 };
 
