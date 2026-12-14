@@ -982,11 +982,16 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 	arm_smmu_rpm_put(smmu);
 }
 
+static struct iommu_domain *arm_smmu_prot_domain_alloc(struct arm_smmu_device *smmu);
+
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 {
 	struct arm_smmu_domain *smmu_domain;
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct arm_smmu_device *smmu = cfg->smmu;
+
+	if (cfg->prot)
+		return arm_smmu_prot_domain_alloc(smmu);
 
 	/*
 	 * Allocate the domain and initialise some of its data structures.
@@ -1250,6 +1255,8 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 	cfg = dev_iommu_priv_get(dev);
 	if (!cfg)
 		return -ENODEV;
+	if (cfg->prot)
+		return -EINVAL;
 
 	smmu = cfg->smmu;
 
@@ -1289,6 +1296,9 @@ static int arm_smmu_attach_dev_type(struct device *dev,
 
 	if (!cfg)
 		return -ENODEV;
+	/* The secure world programs a protected stream: only blocking is a no-op */
+	if (cfg->prot)
+		return type == S2CR_TYPE_FAULT ? 0 : -EINVAL;
 	smmu = cfg->smmu;
 
 	ret = arm_smmu_rpm_get(smmu);
@@ -1331,6 +1341,67 @@ static struct iommu_domain arm_smmu_blocked_domain = {
 	.type = IOMMU_DOMAIN_BLOCKED,
 	.ops = &arm_smmu_blocked_ops,
 };
+
+/*
+ * A stream the device tree marks iommu-protected: the driver programs no
+ * stream match for it, and nothing can be mapped. The device reaches
+ * memory only through what the secure world maps for it.
+ */
+static int arm_smmu_prot_attach_dev(struct iommu_domain *domain,
+				    struct device *dev, struct iommu_domain *old)
+{
+	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
+
+	return cfg && cfg->prot ? 0 : -EINVAL;
+}
+
+static int arm_smmu_prot_map_pages(struct iommu_domain *domain,
+				   unsigned long iova, phys_addr_t paddr,
+				   size_t pgsize, size_t pgcount, int prot,
+				   gfp_t gfp, size_t *mapped)
+{
+	return -EACCES;
+}
+
+static size_t arm_smmu_prot_unmap_pages(struct iommu_domain *domain,
+					unsigned long iova, size_t pgsize,
+					size_t pgcount,
+					struct iommu_iotlb_gather *gather)
+{
+	return 0;
+}
+
+static phys_addr_t arm_smmu_prot_iova_to_phys(struct iommu_domain *domain,
+					      dma_addr_t iova)
+{
+	return 0;
+}
+
+static void arm_smmu_prot_domain_free(struct iommu_domain *domain)
+{
+	kfree(domain);
+}
+
+static const struct iommu_domain_ops arm_smmu_prot_domain_ops = {
+	.attach_dev	= arm_smmu_prot_attach_dev,
+	.map_pages	= arm_smmu_prot_map_pages,
+	.unmap_pages	= arm_smmu_prot_unmap_pages,
+	.iova_to_phys	= arm_smmu_prot_iova_to_phys,
+	.free		= arm_smmu_prot_domain_free,
+};
+
+static struct iommu_domain *arm_smmu_prot_domain_alloc(struct arm_smmu_device *smmu)
+{
+	struct iommu_domain *domain = kzalloc_obj(*domain);
+
+	if (!domain)
+		return NULL;
+	domain->ops = &arm_smmu_prot_domain_ops;
+	domain->pgsize_bitmap = SZ_4K;
+	domain->geometry.aperture_end = DMA_BIT_MASK(32);
+	domain->geometry.force_aperture = true;
+	return domain;
+}
 
 static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
 			      phys_addr_t paddr, size_t pgsize, size_t pgcount,
@@ -1483,6 +1554,8 @@ static bool arm_smmu_capable(struct device *dev, enum iommu_cap cap)
 	case IOMMU_CAP_NOEXEC:
 	case IOMMU_CAP_DEFERRED_FLUSH:
 		return true;
+	case IOMMU_CAP_SECURE_STREAM:
+		return cfg->prot;
 	default:
 		return false;
 	}
@@ -1547,6 +1620,16 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 	while (i--)
 		cfg->smendx[i] = INVALID_SMENDX;
 
+	if (of_property_read_bool(dev->of_node, "iommu-protected")) {
+		ret = -ENODEV;
+		if (fwspec->num_ids != 1) {
+			dev_warn(dev, "a protected stream needs exactly one stream ID: no IOMMU\n");
+			goto out_cfg_free;
+		}
+		cfg->prot = true;
+		goto out_link;
+	}
+
 	ret = arm_smmu_rpm_get(smmu);
 	if (ret < 0)
 		goto out_cfg_free;
@@ -1557,6 +1640,7 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 	if (ret)
 		goto out_cfg_free;
 
+out_link:
 	device_link_add(dev, smmu->dev,
 			DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER);
 
@@ -1574,6 +1658,9 @@ static void arm_smmu_release_device(struct device *dev)
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	int ret;
 
+	if (cfg->prot)
+		goto out_free;
+
 	ret = arm_smmu_rpm_get(cfg->smmu);
 	if (ret < 0)
 		return;
@@ -1581,7 +1668,7 @@ static void arm_smmu_release_device(struct device *dev)
 	arm_smmu_master_free_smes(cfg, fwspec);
 
 	arm_smmu_rpm_put(cfg->smmu);
-
+out_free:
 	kfree(cfg);
 }
 
@@ -1604,6 +1691,10 @@ static struct iommu_group *arm_smmu_device_group(struct device *dev)
 	struct arm_smmu_device *smmu = cfg->smmu;
 	struct iommu_group *group = NULL;
 	int i, idx;
+
+	/* No stream map entries: the stream cannot be shared with the kernel's */
+	if (cfg->prot)
+		return generic_device_group(dev);
 
 	mutex_lock(&smmu->stream_map_mutex);
 	for_each_cfg_sme(cfg, fwspec, i, idx) {
@@ -1692,6 +1783,9 @@ static int arm_smmu_def_domain_type(struct device *dev)
 
 	if (using_legacy_binding)
 		return IOMMU_DOMAIN_IDENTITY;
+
+	if (cfg->prot)
+		return IOMMU_DOMAIN_DMA;
 
 	if (impl && impl->def_domain_type)
 		return impl->def_domain_type(dev);
