@@ -166,6 +166,14 @@ struct tee_protmem_pool {
  *			with physical address of the buffer or to return the
  *			@parent_shm of the memory pool
  * @destroy_pool:	called when destroying the pool
+ * @grant:		optional, let @dev reach the buffer in @sgt, one
+ *			physically contiguous range: the secure world maps it
+ *			for the device and returns the device address in
+ *			@dev_addr, and a @cookie for @revoke. A pool with
+ *			@grant serves its memory to devices only that way.
+ * @revoke:		undo a @grant; the device no longer reaches the buffer
+ *			when it returns 0. On an error the device may still
+ *			reach it, so the buffer must never be reused.
  */
 struct tee_protmem_pool_ops {
 	int (*alloc)(struct tee_protmem_pool *pool, struct sg_table *sgt,
@@ -175,6 +183,10 @@ struct tee_protmem_pool_ops {
 			  size_t offs, struct tee_shm *shm,
 			  struct tee_shm **parent_shm);
 	void (*destroy_pool)(struct tee_protmem_pool *pool);
+	int (*grant)(struct tee_protmem_pool *pool, struct device *dev,
+		     struct sg_table *sgt, dma_addr_t *dev_addr, u64 *cookie);
+	int (*revoke)(struct tee_protmem_pool *pool, struct device *dev,
+		      u64 cookie);
 };
 
 /**
