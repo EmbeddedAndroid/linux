@@ -274,6 +274,11 @@ enum iommu_cap {
 	IOMMU_CAP_DIRTY_TRACKING,	/* IOMMU supports dirty tracking */
 	/* ATS is supported and may be enabled for this device */
 	IOMMU_CAP_PCI_ATS_SUPPORTED,
+	/*
+	 * The secure world owns the device's stream: the IOMMU driver maps
+	 * nothing for it, the device reaches only what the secure world maps.
+	 */
+	IOMMU_CAP_SECURE_STREAM,
 };
 
 /* These are the possible reserved region types */
