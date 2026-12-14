@@ -8,6 +8,11 @@
 struct pkvm_iommu_ops {
 	int (*init)(void);
 	/*
+	 * Optional, called once host_stage2_idmap mirrored the host stage-2,
+	 * without host_mmu.lock. An error fails pKVM initialisation.
+	 */
+	int (*enable)(void);
+	/*
 	 * Mirror [start, end) of the host stage-2 with IOMMU_* @prot, where 0
 	 * unmaps. Called with host_mmu.lock held. A range may already be mapped
 	 * with the same @prot, which must succeed.
