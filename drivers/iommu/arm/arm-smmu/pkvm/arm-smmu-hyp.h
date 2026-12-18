@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * State of the pKVM MMU-500 driver, shared with its kernel side, and its
- * rules, pure functions.
+ * rules, pure functions that KUnit tests.
  *
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
