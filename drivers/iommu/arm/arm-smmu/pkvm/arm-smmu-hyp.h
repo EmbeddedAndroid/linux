@@ -8,12 +8,14 @@
 #ifndef __ARM_SMMU_HYP_H
 #define __ARM_SMMU_HYP_H
 
+#include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/wordpart.h>
 
 #include <asm/kvm_asm.h>
 
@@ -48,6 +50,20 @@ struct smmu_layout {
 };
 
 /*
+ * The registers that power, reset and clock a power-gated instance, all
+ * 32-bit: in the Qualcomm GPU clock controller, the vote for the SMMU clock
+ * and, in another page, the GDSC control and status registers and the
+ * block reset register.
+ */
+struct arm_smmu_pkvm_power {
+	phys_addr_t		vote;
+	u32			vote_bit;
+	phys_addr_t		gdscr;
+	phys_addr_t		gds_hw_ctrl;
+	phys_addr_t		bcr;
+};
+
+/*
  * One MMU-500 that the hypervisor takes. The kernel fills in the first
  * fields in an array that the hypervisor takes at init; the rest belongs
  * to the hypervisor.
@@ -55,6 +71,12 @@ struct smmu_layout {
 struct arm_smmu_pkvm_smmu {
 	phys_addr_t		base;
 	size_t			size;
+	/*
+	 * A power-gated instance (power.vote set) can only be read once the
+	 * host powered it up: the kernel gives the number of context banks.
+	 */
+	struct arm_smmu_pkvm_power power;
+	u32			nr_cb;
 
 	void __iomem		*gr0;
 	void __iomem		*gr1;
@@ -65,7 +87,21 @@ struct arm_smmu_pkvm_smmu {
 	u32			s2cr[SMMU_MAX_ENTRIES];
 	u32			smr[SMMU_MAX_ENTRIES];
 	u32			scr0;		/* as the host wrote it */
+
+	/* Power-gated instances */
+	void __iomem		*vote;		/* the page of the vote register */
+	void __iomem		*gdsc;		/* the page of the GDSC and BCR */
+	bool			armed;		/* programmed, and so far intact */
+	bool			blocked;	/* refused: every stream faults */
+	bool			stale;		/* unreachable since a shadow change */
+	bool			host_reset;	/* the host holds the block in reset */
+	bool			hyp_reset;	/* the hypervisor holds the block in reset */
 };
+
+static inline bool smmu_power_gated(const struct arm_smmu_pkvm_smmu *smmu)
+{
+	return smmu->power.vote;
+}
 
 static inline int smmu_layout_init(u32 nr_smr, u32 nr_cb, struct smmu_layout *l)
 {
@@ -101,7 +137,8 @@ static inline bool smmu_boot_uses_shadow(const struct smmu_layout *l,
 
 /*
  * Whether the shadow bank holds what the hypervisor programmed: the secure
- * world may own the top banks, and then the writes are ignored.
+ * world may own the top banks, and then the writes are ignored, and a
+ * power-gated instance loses its state while unpowered.
  */
 static inline bool smmu_shadow_intact(const struct smmu_layout *l, u32 cbar,
 				      u64 ttbr0, u64 vttbr)
@@ -276,6 +313,9 @@ static inline unsigned int smmu_id_size_to_bits(u32 size)
 /*
  * The instances the kernel described: page aligned, room for the two
  * global register pages and at least two banks, none overlapping another.
+ * The power controls of a power-gated instance are 32-bit aligned, the
+ * GDSC and the block reset in one page, apart from the vote's and outside
+ * every SMMU, and its banks fit the upper half of its space.
  */
 static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 				       size_t nr, u64 page)
@@ -286,14 +326,30 @@ static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 		return -EINVAL;
 	for (i = 0; i < nr; i++) {
 		const struct arm_smmu_pkvm_smmu *a = &smmus[i];
+		const struct arm_smmu_pkvm_power *p = &a->power;
 
 		if (!a->base || ((a->base | a->size) & (page - 1)) ||
 		    a->size < 4 * page || a->base + a->size < a->base)
 			return -EINVAL;
-		for (j = 0; j < i; j++) {
+		if (smmu_power_gated(a) &&
+		    (((p->vote | p->gdscr | p->gds_hw_ctrl | p->bcr) & 3) ||
+		     p->vote_bit > 30 || !p->gdscr || !p->gds_hw_ctrl || !p->bcr ||
+		     (p->gdscr & ~(page - 1)) != (p->bcr & ~(page - 1)) ||
+		     (p->gdscr & ~(page - 1)) != (p->gds_hw_ctrl & ~(page - 1)) ||
+		     (p->gdscr & ~(page - 1)) == (p->vote & ~(page - 1)) ||
+		     ((a->size / 2) & (page - 1)) ||
+		     a->nr_cb < 2 || a->nr_cb > SMMU_MAX_ENTRIES ||
+		     (u64)a->nr_cb * page > a->size / 2))
+			return -EINVAL;
+		for (j = 0; j < nr; j++) {
 			const struct arm_smmu_pkvm_smmu *b = &smmus[j];
 
-			if (a->base < b->base + b->size && b->base < a->base + a->size)
+			if (smmu_power_gated(a) &&
+			    ((p->vote >= b->base && p->vote - b->base < b->size) ||
+			     (p->gdscr >= b->base && p->gdscr - b->base < b->size)))
+				return -EINVAL;
+			if (j < i && a->base < b->base + b->size &&
+			    b->base < a->base + a->size)
 				return -EINVAL;
 		}
 	}
@@ -311,6 +367,160 @@ smmu_for_addr(struct arm_smmu_pkvm_smmu *smmus, size_t nr, u64 addr, u64 page)
 		    addr - smmus[i].base < (u64)smmus[i].nr_global * page)
 			return &smmus[i];
 	return NULL;
+}
+
+/*
+ * A power-gated instance's ID1 must describe the banks the kernel gave,
+ * in the upper half of the space.
+ */
+static inline bool smmu_gated_id_ok(u32 id1, u64 size, u32 nr_cb, u64 page)
+{
+	u32 numpage = 1 << (FIELD_GET(ARM_SMMU_ID1_NUMPAGENDXB, id1) + 1);
+
+	return FIELD_GET(ARM_SMMU_ID1_NUMCB, id1) == nr_cb &&
+	       (u64)numpage * page * 2 == size;
+}
+
+/* The Qualcomm GPU clock controller registers of a power-gated instance */
+#define SMMU_GDS_HW_CTRL_PWR_ON		BIT(31)
+#define SMMU_GDSCR_SW_COLLAPSE		BIT(0)
+#define SMMU_GDSCR_HW_CONTROL		BIT(1)
+#define SMMU_GDSCR_SW_OVERRIDE		BIT(2)
+#define SMMU_GDSCR_RETAIN_FF		BIT(11)
+#define SMMU_GDSCR_HOST			(SMMU_GDSCR_SW_COLLAPSE | SMMU_GDSCR_RETAIN_FF)
+#define SMMU_BCR_BLK_ARES		BIT(0)
+#define SMMU_VOTE_CLK_OFF		BIT(31)
+
+/* Powered and out of reset */
+static inline bool smmu_gated_powered(u32 gds_hw_ctrl, u32 bcr)
+{
+	return (gds_hw_ctrl & SMMU_GDS_HW_CTRL_PWR_ON) && !(bcr & SMMU_BCR_BLK_ARES);
+}
+
+/* ...and clocked */
+static inline bool smmu_gated_reachable(u32 gds_hw_ctrl, u32 bcr, u32 vote)
+{
+	return smmu_gated_powered(gds_hw_ctrl, bcr) && !(vote & SMMU_VOTE_CLK_OFF);
+}
+
+/*
+ * A host GDSCR write collapses or powers up the domain and sets its
+ * retention, nothing else: it cannot hand the GDSC to hardware control or
+ * its power switches to software, nor stretch a collapse with its waits.
+ */
+static inline u32 smmu_gdscr_filter(u32 hw, u32 host)
+{
+	return (hw & ~(SMMU_GDSCR_HOST | SMMU_GDSCR_HW_CONTROL | SMMU_GDSCR_SW_OVERRIDE)) |
+	       (host & SMMU_GDSCR_HOST);
+}
+
+/* A host read of the block reset shows the host's own, not the hypervisor's */
+static inline u32 smmu_bcr_filter(u32 hw, bool host_reset)
+{
+	return (hw & ~SMMU_BCR_BLK_ARES) | (host_reset ? SMMU_BCR_BLK_ARES : 0);
+}
+
+/* A host write to the vote register changes the SMMU's vote only */
+static inline u32 smmu_vote_filter(u32 hw, u32 host, u32 bit)
+{
+	return (hw & ~BIT(bit)) | (host & BIT(bit));
+}
+
+/*
+ * The Qualcomm SCM call that opens the GPU command processor's aperture
+ * onto a context bank of the Adreno SMMU: x2 holds the bank, with the
+ * other bits as qcom_scm_set_gpu_smmu_aperture sets them.
+ */
+#define SMMU_SCM_CP_APERTURE		0x0c1b
+#define SMMU_SCM_CP_APERTURE_CB		GENMASK(7, 0)
+#define SMMU_SCM_CP_APERTURE_ARG	0xffff0000
+#define SMMU_SCM_EINVAL_ARG		-2
+
+/* Whether a host SMC may go to firmware: the aperture only onto a host bank */
+static inline bool smmu_scm_allowed(const struct smmu_layout *l, u64 func_id,
+				    u64 x2)
+{
+	if (ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
+	    ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_CP_APERTURE)
+		return true;
+	if (!ARM_SMCCC_IS_64(func_id))
+		x2 = lower_32_bits(x2);
+	return (x2 & ~SMMU_SCM_CP_APERTURE_CB) == SMMU_SCM_CP_APERTURE_ARG &&
+	       FIELD_GET(SMMU_SCM_CP_APERTURE_CB, x2) < l->cb_host;
+}
+
+enum smmu_settle_act {
+	SMMU_SETTLE_NONE,
+	SMMU_SETTLE_ARM,	/* arm it, or check it is still armed */
+	SMMU_SETTLE_RELEASE,	/* lift the hypervisor's reset and arm it */
+};
+
+/*
+ * What a power-gated instance needs after a change to its power, reset or
+ * clock, so that while it is powered and out of reset it is armed or
+ * blocked. The SMMU is in reset while the GDSC is off or someone holds the
+ * block reset. While the domain is on, the hypervisor lifts its own only to
+ * arm it, and only while the host asks for neither the reset nor the power
+ * off (@host_off), as another voter may hold the domain on. @known:
+ * armed with nothing to invalidate, or blocked. @retry: a power-up, after
+ * which it is checked anyway.
+ */
+static inline enum smmu_settle_act smmu_settle_decide(bool gds_on, bool host_off,
+						      bool hyp_reset, bool known,
+						      bool retry)
+{
+	if (!gds_on || host_off)
+		return SMMU_SETTLE_NONE;
+	if (hyp_reset)
+		return SMMU_SETTLE_RELEASE;
+	return retry || !known ? SMMU_SETTLE_ARM : SMMU_SETTLE_NONE;
+}
+
+/*
+ * Whether a host power-up lifts the reset the hypervisor holds first: the
+ * domain does not power up with the block held in reset. Unless the host
+ * holds it too, or the domain is already on and the SMMU still to arm.
+ */
+static inline bool smmu_powerup_release(bool gds_on, bool hyp_reset,
+					bool host_reset)
+{
+	return !gds_on && hyp_reset && !host_reset;
+}
+
+/*
+ * Whether a host power-up is pending under the hypervisor's reset: the host
+ * is out of its own reset with the domain requested on (@collapse clear)
+ * but still off. The hypervisor then lifts its reset for the power-up, on a
+ * host write of the block reset or a host read of the power status.
+ */
+static inline bool smmu_powerup_pending(bool gds_on, bool hyp_reset,
+					bool host_reset, bool collapse)
+{
+	return smmu_powerup_release(gds_on, hyp_reset, host_reset) && !collapse;
+}
+
+enum smmu_flush_act {
+	SMMU_FLUSH_DONE,
+	SMMU_FLUSH_DEFER,	/* when the SMMU is next armed */
+	SMMU_FLUSH_RESET,	/* hold the GPU in reset */
+};
+
+/*
+ * A shadow change on a power-gated instance, from whether the
+ * hypervisor holds the block in reset, the power status, the result of
+ * the invalidation it then tried (which also fails if the SMMU lost its
+ * state), and the power status after a failed one. A failure is deferred
+ * only if the power went away meanwhile; while it is on, the GPU is held
+ * in reset.
+ */
+static inline enum smmu_flush_act smmu_flush_decide(bool hyp_reset, bool powered,
+						    int inval, bool powered_after)
+{
+	if (hyp_reset || !powered)
+		return SMMU_FLUSH_DEFER;
+	if (!inval)
+		return SMMU_FLUSH_DONE;
+	return powered_after ? SMMU_FLUSH_RESET : SMMU_FLUSH_DEFER;
 }
 
 #endif /* __ARM_SMMU_HYP_H */
