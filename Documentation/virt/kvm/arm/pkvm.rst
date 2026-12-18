@@ -78,7 +78,8 @@ DMA isolation using an IOMMU
 ----------------------------
 
 Status: Supported for devices behind SMMUv3 supporting dual stages
-of translation.
+of translation, or behind the Arm MMU-500 within the limits below, but
+not both on one system.
 
 With ``CONFIG_ARM_SMMU_V3_PKVM``, the hypervisor will take over the SMMUs
 on the system and provide an architectural emulation to the kernel SMMUv3
@@ -99,6 +100,72 @@ This implementation trusts the system firmware not to allow the untrusted
 host kernel to bypass the SMMUv3.
 For example, by resetting the power. In that case, it is the firmware's
 responsibility to save/restore the SMMUv3 state.
+
+MMU-500
+~~~~~~~
+
+With ``CONFIG_ARM_SMMU_PKVM``, the hypervisor takes the Arm MMU-500
+(SMMUv2) instances described by the device tree. The MMU-500 keeps its
+configuration in registers rather than in memory: the hypervisor takes
+the global register pages and the top context bank, which it programs
+as a stage-2 bank walking a mirror of the host stage-2. Host accesses
+to GR0 and GR1 are emulated, the other global register pages read as
+zero and ignore writes:
+
+- the host sees one context bank less, stage 1 only and no 16-bit VMIDs;
+- stage-1 context banks are nested on the hypervisor's bank, with its
+  VMID;
+- bypass streams translate through the hypervisor's bank;
+- a host stage-2 bank becomes a stage-1 bank with stage 2 faulting, and
+  its streams fault, as do those of banks that only do stage 2 and
+  unmatched streams;
+- translation cannot be disabled (sCR0.CLIENTPD);
+- writes to GR0 registers that arm-smmu does not write are ignored, and
+  of those it writes, sACR and S2CR keep only the fields arm-smmu sets.
+
+The hypervisor emulates aligned 32-bit loads and stores to the pages it
+traps. Any other host access to them (another size, unaligned, or one
+without a valid syndrome, such as a load pair) is injected back into
+the host as a data abort, as for any page the hypervisor owns.
+
+The mirror's tables come from the "kvm-arm.iommu_pgt_mem" pool above,
+which must hold page mappings of all memory.
+
+The host keeps the pages of its own context banks. The arm-smmu driver
+defers its probe of an instance the hypervisor takes until pKVM has
+initialised, or failed to, in which case the host drives the SMMU and
+DMA is not isolated.
+
+Every MMU-500 is left to the host, and DMA is not isolated, if one of
+them is not coherent, if one is in a power domain or has clocks (it may
+be off when pKVM initialises) and the driver cannot program it at the
+first host access instead, which needs CONFIG_PM, if there is an NVIDIA
+(nvidia,smmu-500) or Marvell AP806 (marvell,ap806-smmu-500) MMU-500 or
+more than eight, if their register ranges are misaligned or overlap, or
+if "kvm-arm.iommu_pgt_mem" is too small for a mirror of the host
+stage-2.
+The hypervisor takes one IOMMU driver, so once the MMU-500 driver is
+registered, an SMMUv3 on the same system is left to the host, as is any
+other SMMU (MMU-400, MMU-401, SMMUv1 or v2); the kernel warns about
+each. pKVM fails to initialise if an instance it takes does not support
+the AArch64 4KB stage-2 granule, coherent table walks, stream matching
+or nested translation, or supports extended stream IDs or 64KB register
+pages, if it has fewer than two context banks or more banks than its
+register range holds, if firmware left a stream on the top context bank,
+or if the secure world owns that bank. An instance programmed at the
+first host access is checked there instead, including that its address
+sizes cover the mirror, and blocked, every stream faulting, if a check
+fails; one refused for a stream on the top bank stays blocked. A host
+write of sCR0.CLIENTPD to such an instance blocks it the same way until
+the host next accesses its global registers.
+
+An instance that loses its state while pKVM runs (a system suspend, a
+reset) is programmed again from the host's copies at the next host
+access to its global registers, or blocked, every stream faulting, if
+it cannot be; one outside a power domain also at the next removal from
+the mirror, if that comes first. Until then it is in its reset state,
+which bypasses: keeping the state across a power loss the host can
+cause is left to firmware.
 
 Proxying of Trustzone services
 ------------------------------
