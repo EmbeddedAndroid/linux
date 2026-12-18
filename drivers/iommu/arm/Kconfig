@@ -85,6 +85,17 @@ config ARM_SMMU_PKVM
 
 	  Say Y here if you intend to enable KVM in protected mode on a
 	  system with MMU-500 SMMUs.
+
+config ARM_SMMU_PKVM_KUNIT_TEST
+	tristate "KUnit tests for the pKVM MMU-500 driver" if !KUNIT_ALL_TESTS
+	depends on ARM_SMMU_PKVM && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Enable this option to unit-test the rules of the pKVM MMU-500
+	  driver: what the host reads and writes of the global registers,
+	  the layout of context banks and the checks of the instances.
+
+	  If unsure, say N.
 endif
 
 config ARM_SMMU_V3
