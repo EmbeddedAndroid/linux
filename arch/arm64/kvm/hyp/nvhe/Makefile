@@ -33,6 +33,7 @@ hyp-obj-$(CONFIG_LIST_HARDENED) += list_debug.o
 hyp-obj-$(CONFIG_NVHE_EL2_TRACING) += clock.o trace.o events.o
 hyp-obj-y += $(lib-objs)
 
+hyp-obj-$(CONFIG_ARM_SMMU_PKVM) += ../../../../../drivers/iommu/arm/arm-smmu/pkvm/arm-smmu-hyp.o
 hyp-obj-$(CONFIG_IOMMU_IO_PGTABLE_LPAE_PKVM) += ../../../../../drivers/iommu/io-pgtable-arm.o
 
 # Path to simple_ring_buffer.c
