@@ -56,6 +56,11 @@ struct smmu_layout {
 struct arm_smmu_pkvm_smmu {
 	phys_addr_t		base;
 	size_t			size;
+	/*
+	 * A power-gated instance (nr_cb set) can only be read while the host
+	 * keeps it powered: the kernel gives the number of context banks.
+	 */
+	u32			nr_cb;
 	bool			qcom_scm;	/* behind Qualcomm firmware */
 
 	void __iomem		*gr0;
@@ -68,7 +73,16 @@ struct arm_smmu_pkvm_smmu {
 	u32			smr[SMMU_MAX_ENTRIES];
 	u32			scr0;		/* as the host wrote it */
 	bool			armed;		/* fully programmed, and so far intact */
+
+	/* Power-gated instances */
+	bool			in_use;		/* accessed since the host disabled it */
+	bool			held;		/* blocked, which the SMMU took */
 };
+
+static inline bool smmu_power_gated(const struct arm_smmu_pkvm_smmu *smmu)
+{
+	return smmu->nr_cb;
+}
 
 static inline int smmu_layout_init(u32 nr_smr, u32 nr_cb, struct smmu_layout *l)
 {
@@ -317,6 +331,7 @@ static inline unsigned int smmu_id_size_to_bits(u32 size)
 /*
  * The instances the kernel described: page aligned, room for the two
  * global register pages and at least two banks, none overlapping another.
+ * The banks of a power-gated instance fit the upper half of its space.
  */
 static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 				       size_t nr, u64 page)
@@ -330,6 +345,11 @@ static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 
 		if (!a->base || ((a->base | a->size) & (page - 1)) ||
 		    a->size < 4 * page || a->base + a->size < a->base)
+			return -EINVAL;
+		if (smmu_power_gated(a) &&
+		    (((a->size / 2) & (page - 1)) ||
+		     a->nr_cb < 2 || a->nr_cb > SMMU_MAX_ENTRIES ||
+		     (u64)a->nr_cb * page > a->size / 2))
 			return -EINVAL;
 		for (j = 0; j < i; j++) {
 			const struct arm_smmu_pkvm_smmu *b = &smmus[j];
@@ -355,6 +375,18 @@ smmu_for_addr(struct arm_smmu_pkvm_smmu *smmus, size_t nr, u64 addr, u64 page)
 }
 
 /*
+ * A power-gated instance's ID1 must describe the banks the kernel gave,
+ * in the upper half of the space.
+ */
+static inline bool smmu_gated_id_ok(u32 id1, u64 size, u32 nr_cb, u64 page)
+{
+	u32 numpage = 1 << (FIELD_GET(ARM_SMMU_ID1_NUMPAGENDXB, id1) + 1);
+
+	return FIELD_GET(ARM_SMMU_ID1_NUMCB, id1) == nr_cb &&
+	       (u64)numpage * page * 2 == size;
+}
+
+/*
  * The Qualcomm SCM calls that read or write a register for the normal
  * world, x2 the address: never one of an SMMU the hypervisor took.
  */
@@ -377,6 +409,86 @@ static inline bool smmu_scm_io_allowed(u64 func_id, const u64 *x, u64 base,
 		return true;
 	return !smmu_scm_io_hits(lower_32_bits(x[2]), base, size) &&
 	       !smmu_scm_io_hits(x[2], base, size);
+}
+
+/*
+ * The Qualcomm SCM call that opens the GPU command processor's aperture
+ * onto a context bank of the Adreno SMMU, with its arguments as
+ * qcom_scm_set_gpu_smmu_aperture passes them: x1 the argument info, x2
+ * the bank and x3-x5 unused.
+ */
+#define SMMU_SCM_CP_APERTURE		0x0c1b
+#define SMMU_SCM_CP_APERTURE_ARGINFO	4
+#define SMMU_SCM_CP_APERTURE_CB		GENMASK(7, 0)
+#define SMMU_SCM_CP_APERTURE_ARG	0xffff0000
+#define SMMU_SCM_CP_APERTURE_UNUSED	0xffffffff
+
+/*
+ * Whether a host SMC may go to firmware: the aperture only onto a host
+ * bank, in that form. @x holds the host's x0-x5. The whole registers are
+ * compared for an SMC32 call too, as firmware may read them.
+ */
+static inline bool smmu_scm_allowed(const struct smmu_layout *l, u64 func_id,
+				    const u64 *x)
+{
+	if (ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
+	    ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_CP_APERTURE)
+		return true;
+	return x[1] == SMMU_SCM_CP_APERTURE_ARGINFO &&
+	       (x[2] & ~(u64)SMMU_SCM_CP_APERTURE_CB) == SMMU_SCM_CP_APERTURE_ARG &&
+	       FIELD_GET(SMMU_SCM_CP_APERTURE_CB, x[2]) < l->cb_host &&
+	       x[3] == SMMU_SCM_CP_APERTURE_UNUSED &&
+	       x[4] == SMMU_SCM_CP_APERTURE_UNUSED &&
+	       x[5] == SMMU_SCM_CP_APERTURE_UNUSED;
+}
+
+/*
+ * Whether a host access to a power-gated instance can go on as it is: the
+ * host used the SMMU since it last disabled it, and the SMMU is armed with
+ * the shadow bank intact. Otherwise it is armed first, also after a failed
+ * attempt, as it may have been reset since.
+ */
+static inline bool smmu_gated_ready(bool in_use, bool armed, bool intact)
+{
+	return in_use && armed && intact;
+}
+
+/*
+ * Whether a host sCR0 write disables a power-gated instance, as the host
+ * does before it powers the SMMU off: the hypervisor leaves it blocked
+ * instead of bypassing.
+ */
+static inline bool smmu_gated_parks(u32 scr0)
+{
+	return scr0 & ARM_SMMU_sCR0_CLIENTPD;
+}
+
+/*
+ * Whether a block took, from its TLB sync, the number of groups, every
+ * group read back ORed together, and sCR0 read back: no group matches and
+ * unmatched streams fault. An SMMU that does not answer reads as zero.
+ */
+static inline bool smmu_block_held(int sync, u32 nr_smr, u32 smr_any, u32 scr0)
+{
+	return !sync && nr_smr && !(smr_any & ARM_SMMU_SMR_VALID) &&
+	       smmu_scr0_intact(scr0);
+}
+
+enum smmu_flush_act {
+	SMMU_FLUSH_NONE,	/* not in use, or a block holds */
+	SMMU_FLUSH_INVAL,	/* invalidate, and block if that fails */
+	SMMU_FLUSH_BLOCK,	/* block, as an earlier one did not take */
+};
+
+/* What a shadow change does to a power-gated instance */
+static inline enum smmu_flush_act
+smmu_gated_flush_act(bool in_use, bool armed, bool held)
+{
+	if (!in_use)
+		return SMMU_FLUSH_NONE;
+	if (armed)
+		return SMMU_FLUSH_INVAL;
+	return held ? SMMU_FLUSH_NONE : SMMU_FLUSH_BLOCK;
 }
 
 #endif /* __ARM_SMMU_HYP_H */
