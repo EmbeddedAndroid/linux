@@ -78,7 +78,7 @@ DMA isolation using an IOMMU
 ----------------------------
 
 Status: Supported for devices behind SMMUv3 supporting dual stages
-of translation.
+of translation, and behind the Arm MMU-500 (below).
 
 With ``CONFIG_ARM_SMMU_V3_PKVM``, the hypervisor will take over the SMMUs
 on the system and provide an architectural emulation to the kernel SMMUv3
@@ -99,6 +99,77 @@ This implementation trusts the system firmware not to allow the untrusted
 host kernel to bypass the SMMUv3.
 For example, by resetting the power. In that case, it is the firmware's
 responsibility to save/restore the SMMUv3 state.
+
+MMU-500
+~~~~~~~
+
+With ``CONFIG_ARM_SMMU_PKVM``, the hypervisor takes the Arm MMU-500
+(SMMUv2) instances described by the device tree. The MMU-500 keeps its
+configuration in registers rather than in memory: the hypervisor takes
+the global register pages and the top context bank, which it programs
+as a stage-2 bank walking a mirror of the host stage-2. Host accesses
+to GR0 and GR1 are emulated, the other global register pages read as
+zero and ignore writes:
+
+- the host sees one context bank less and no 16-bit VMIDs;
+- stage-1 context banks are nested on the hypervisor's bank;
+- bypass streams translate through the hypervisor's bank;
+- streams of host stage-2 banks fault, and so do unmatched streams;
+- translation cannot be disabled (sCR0.CLIENTPD);
+- writes to GR0 registers that arm-smmu does not write are ignored.
+
+The hypervisor emulates aligned 32-bit loads and stores to the pages it
+traps, here and below. Any other host access to them (another size,
+unaligned, or one without a valid syndrome, such as a load pair) is
+injected back into the host as a data abort, as for any page the
+hypervisor owns.
+
+The host keeps the pages of its own context banks. The arm-smmu driver
+defers its probe of an instance until pKVM is initialised.
+
+Every MMU-500 is left to the host, and DMA is not isolated, if one of
+them is not coherent, is in a power domain or has clocks (which cannot
+be read when pKVM initialises), if there is an NVIDIA MMU-500
+(nvidia,smmu-500) or more than eight, if their register ranges are
+misaligned or overlap, or if the description of the Adreno SMMU (below:
+its power controls and number of context banks) is not one the driver
+supports. pKVM fails to initialise if an instance it takes does not
+support the AArch64 4KB stage-2 granule, coherent table walks, stream
+matching or the non-secure state, or uses extended stream IDs, if it has
+fewer than two context banks or more banks than its register range
+holds, if firmware left a stream on the top context bank, or if the
+secure world owns that bank. A power-gated instance (below) is blocked
+instead, every stream faulting, until it next leaves reset.
+
+An instance must keep its state while pKVM runs: the hypervisor does
+not program the top context bank again after a power loss it is not
+told about, such as a system suspend.
+
+The MMU-500 of the Qualcomm Adreno GPU is the exception to the power
+domain rule where the driver knows the GPU clock controller (Eliza), and
+the SMMU has no clock but the GPU_CC_HLOS1_VOTE_GPU_SMMU_CLK vote. The
+hypervisor also takes the GPU clock controller registers that power,
+reset and clock it. When the host powers the GPU up or lifts its reset,
+the hypervisor makes every stream fault and programs the SMMU, holding
+the GPU in reset if it cannot. If the domain is not on 2 ms after the
+power-up, the GPU is held in reset too, and while the host still asks
+for the domain on and holds no reset of its own, its next read of the
+power status or the reset retries the power-up. When the host powers it
+off, the hypervisor holds it in reset until the host powers it up again.
+A change to the mirror made while the GPU is off is invalidated then.
+The host reads its own block reset, not the hypervisor's. Between the
+power-up or the end of the reset and that first write, the SMMU is in
+its reset state, which bypasses. The other registers in those pages are
+not filtered: a clock or reset of the SMMU changed through them is not
+covered, and a power-up or reset by another voter that the hypervisor
+does not see is only noticed at the next change to the mirror or host
+access to the global registers, or at a host read of the power status or
+the reset while the hypervisor holds the reset. The partially resident
+region (PRR) of the Adreno SMMU, in a global register page, is not
+available to the host, and the hypervisor passes the firmware call that
+opens the GPU command processor's aperture onto a context bank only when
+its bank argument names a host bank in the form
+qcom_scm_set_gpu_smmu_aperture builds.
 
 Proxying of Trustzone services
 ------------------------------
