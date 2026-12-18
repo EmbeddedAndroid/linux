@@ -93,8 +93,9 @@ config ARM_SMMU_PKVM_KUNIT_TEST
 	help
 	  Enable this option to unit-test the rules of the pKVM MMU-500
 	  driver: what the host reads and writes of the global registers,
-	  the layout of context banks, the checks of the instances and the
-	  filter of Qualcomm firmware calls.
+	  the layout of context banks, the checks of the instances, the
+	  handling of a power-gated instance and the filters of Qualcomm
+	  firmware calls.
 
 	  If unsure, say N.
 endif
