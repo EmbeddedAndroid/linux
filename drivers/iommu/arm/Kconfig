@@ -71,6 +71,20 @@ config ARM_SMMU_QCOM_DEBUG
 	  Say Y here to enable debug for issues such as context faults
 	  or TLB sync timeouts which requires implementation defined
 	  register dumps.
+
+config ARM_SMMU_PKVM
+	bool "Arm MMU-500 support for protected Virtual Machines"
+	depends on KVM && ARM64_4K_PAGES && ARM_SMMU=y && OF
+	select IOMMU_IO_PGTABLE_LPAE_PKVM
+	help
+	  Enable an MMU-500 driver in the KVM hypervisor, to protect VMs
+	  and the hypervisor against accesses from devices that the host
+	  owns. The kernel driver keeps managing the SMMU and its stage-1
+	  context banks, which the hypervisor nests on a stage-2 that
+	  mirrors the host stage-2.
+
+	  Say Y here if you intend to enable KVM in protected mode on a
+	  system with MMU-500 SMMUs.
 endif
 
 config ARM_SMMU_V3
