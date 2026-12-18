@@ -6,6 +6,7 @@
  */
 
 #include <kunit/test.h>
+#include <uapi/linux/psci.h>
 
 #include "pkvm/arm-smmu-hyp.h"
 
@@ -276,6 +277,184 @@ static void arm_smmu_pkvm_test_instances(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 2, SZ_4K), -EINVAL);
 }
 
+static void arm_smmu_pkvm_test_gated_instance(struct kunit *test)
+{
+	struct arm_smmu_pkvm_smmu *s;
+	struct arm_smmu_pkvm_power *p;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	p = &s->power;
+	/* The Eliza Adreno SMMU and GPU clock controller */
+	s->base = 0x3da0000;
+	s->size = SZ_256K;
+	s->nr_cb = 25;
+	p->vote = 0x3d97000;
+	p->gdscr = 0x3d99110;
+	p->gds_hw_ctrl = 0x3d99124;
+	p->bcr = 0x3d9910c;
+	KUNIT_EXPECT_TRUE(test, smmu_power_gated(s));
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+
+	/* Its banks must fit the upper half of its space */
+	s->nr_cb = 33;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->nr_cb = 1;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->nr_cb = 25;
+	/* The GDSC and block reset share a page, apart from the vote */
+	p->bcr = 0x3d9a10c;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	p->bcr = 0x3d9910c;
+	p->vote = 0x3d99000;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	p->vote = 0x3d97002;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	p->vote = 0x3d97000;
+	p->vote_bit = 31;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	p->vote_bit = 0;
+	/* Power controls inside an SMMU */
+	p->vote = 0x3da2000;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	p->vote = 0x3d97000;
+	/* Halves of whole pages */
+	s->size = 5 * SZ_64K + SZ_4K;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->size = SZ_256K;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+}
+
+static void arm_smmu_pkvm_test_gated_power(struct kunit *test)
+{
+	u32 on = SMMU_GDS_HW_CTRL_PWR_ON;
+
+	KUNIT_EXPECT_TRUE(test, smmu_gated_powered(on, 0));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_powered(0, 0));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_powered(on, SMMU_BCR_BLK_ARES));
+	KUNIT_EXPECT_TRUE(test, smmu_gated_reachable(on, 0, BIT(0)));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_reachable(on, 0, SMMU_VOTE_CLK_OFF | BIT(0)));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_reachable(0, 0, 0));
+
+	/* The host cannot hand the GDSC to hardware or touch other votes */
+	KUNIT_EXPECT_EQ(test, smmu_gdscr_filter(0, SMMU_GDSCR_HW_CONTROL | 0x00222801),
+			0x00000801);
+	KUNIT_EXPECT_EQ(test, smmu_gdscr_filter(0x00222ff8, 0x00fff001), 0x002227f9);
+	KUNIT_EXPECT_EQ(test, smmu_gdscr_filter(SMMU_GDSCR_RETAIN_FF, 0), 0);
+	KUNIT_EXPECT_EQ(test, smmu_gdscr_filter(0, SMMU_GDSCR_SW_OVERRIDE | 0xf0), 0);
+	KUNIT_EXPECT_EQ(test, smmu_gdscr_filter(0x80000000 | SMMU_GDSCR_HW_CONTROL |
+						SMMU_GDSCR_SW_OVERRIDE, 0x1),
+			0x80000001);
+	KUNIT_EXPECT_EQ(test, smmu_vote_filter(0x80000006, 0x1, 0), 0x80000007);
+	KUNIT_EXPECT_EQ(test, smmu_vote_filter(0x7, 0x0, 0), 0x6);
+	KUNIT_EXPECT_EQ(test, smmu_vote_filter(0x6, 0xffffffff, 1), 0x6);
+	/* The hypervisor's reset is hidden, the host's shown, the rest kept */
+	KUNIT_EXPECT_EQ(test, smmu_bcr_filter(0x5, false), 0x4);
+	KUNIT_EXPECT_EQ(test, smmu_bcr_filter(0x4, true), 0x5);
+	KUNIT_EXPECT_EQ(test, smmu_bcr_filter(0x1, true), 0x1);
+}
+
+static void arm_smmu_pkvm_test_gated_settle(struct kunit *test)
+{
+	/* In reset: nothing reaches memory through it */
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(false, false, false, false, true),
+			SMMU_SETTLE_NONE);
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, true, false, false, true),
+			SMMU_SETTLE_NONE);
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, true, true, false, true),
+			SMMU_SETTLE_NONE);
+	/* Powered off by the host, held on by another voter */
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, true, true, false, false),
+			SMMU_SETTLE_NONE);
+
+	/* Out of reset: armed, blocked or back in reset */
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, false, false, false, false),
+			SMMU_SETTLE_ARM);
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, false, false, true, true),
+			SMMU_SETTLE_ARM);
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, false, false, true, false),
+			SMMU_SETTLE_NONE);
+
+	/* The host lifted its reset: the hypervisor's goes to arm it */
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, false, true, false, false),
+			SMMU_SETTLE_RELEASE);
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, false, true, true, true),
+			SMMU_SETTLE_RELEASE);
+}
+
+static void arm_smmu_pkvm_test_gated_powerup(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, smmu_powerup_release(false, true, false));
+	/* Armed under the hypervisor's clock vote instead */
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_release(true, true, false));
+	/* The host's own reset stays, as on bare metal */
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_release(false, true, true));
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_release(false, false, false));
+}
+
+static void arm_smmu_pkvm_test_gated_pending(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, smmu_powerup_pending(false, true, false, false));
+	/* The host asked the domain off */
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_pending(false, true, false, true));
+	/* The host keeps its reset */
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_pending(false, true, true, false));
+	/* Already on: armed by smmu_gated_settle() */
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_pending(true, true, false, false));
+	KUNIT_EXPECT_FALSE(test, smmu_powerup_pending(false, false, false, false));
+}
+
+static void arm_smmu_pkvm_test_gated_flush(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, smmu_flush_decide(false, true, 0, true), SMMU_FLUSH_DONE);
+	KUNIT_EXPECT_EQ(test, smmu_flush_decide(false, false, 0, false), SMMU_FLUSH_DEFER);
+	KUNIT_EXPECT_EQ(test, smmu_flush_decide(true, true, 0, true), SMMU_FLUSH_DEFER);
+	/* A failed invalidation while the GPU stays powered stops the GPU */
+	KUNIT_EXPECT_EQ(test, smmu_flush_decide(false, true, -ETIMEDOUT, true),
+			SMMU_FLUSH_RESET);
+	KUNIT_EXPECT_EQ(test, smmu_flush_decide(false, true, -ETIMEDOUT, false),
+			SMMU_FLUSH_DEFER);
+	/* So does one that finds the SMMU lost its state */
+	KUNIT_EXPECT_EQ(test, smmu_flush_decide(false, true, -ENODEV, true),
+			SMMU_FLUSH_RESET);
+}
+
+static void arm_smmu_pkvm_test_gated_id(struct kunit *test)
+{
+	u32 id1 = FIELD_PREP(ARM_SMMU_ID1_NUMPAGENDXB, 4) | FIELD_PREP(ARM_SMMU_ID1_NUMCB, 25);
+
+	/* 32 global pages and 25 banks in a 256 KiB space */
+	KUNIT_EXPECT_TRUE(test, smmu_gated_id_ok(id1, SZ_256K, 25, SZ_4K));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_id_ok(id1, SZ_256K, 24, SZ_4K));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_id_ok(id1, SZ_512K, 25, SZ_4K));
+}
+
+static void arm_smmu_pkvm_test_scm(struct kunit *test)
+{
+	u32 aperture = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
+					  ARM_SMCCC_OWNER_SIP, SMMU_SCM_CP_APERTURE);
+	u32 aperture32 = ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32,
+					    ARM_SMCCC_OWNER_SIP, SMMU_SCM_CP_APERTURE);
+	u32 oem = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
+				     ARM_SMCCC_OWNER_OEM, SMMU_SCM_CP_APERTURE);
+	u32 other = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
+				       ARM_SMCCC_OWNER_SIP, 0x0c1c);
+	struct smmu_layout l;
+
+	smmu_layout(test, &l);
+	/* As qcom_scm_set_gpu_smmu_aperture() passes the bank */
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture, 0xffff0000));
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture, 0xffff0017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff0018));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff00ff));
+	/* Whatever the call type and convention */
+	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture32, 0xffff0018));
+	/* Other calls go to firmware, those of other owners too */
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, oem, 0xffff0018));
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, other, 0xffff0018));
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, PSCI_0_2_FN64_CPU_ON, 0x18));
+}
+
 static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_layout),
 	KUNIT_CASE(arm_smmu_pkvm_test_boot_shadow),
@@ -288,6 +467,14 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_id),
 	KUNIT_CASE(arm_smmu_pkvm_test_id_ok),
 	KUNIT_CASE(arm_smmu_pkvm_test_instances),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_instance),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_power),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_settle),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_powerup),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_pending),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_flush),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_id),
+	KUNIT_CASE(arm_smmu_pkvm_test_scm),
 	{}
 };
 
