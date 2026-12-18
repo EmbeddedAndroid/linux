@@ -190,6 +190,16 @@ static void arm_smmu_pkvm_test_scr0(struct kunit *test)
 			ARM_SMMU_sCR0_SMCFCFG);
 }
 
+static void arm_smmu_pkvm_test_gr0_write(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, smmu_gr0_host_write(ARM_SMMU_GR0_sGFSR));
+	KUNIT_EXPECT_TRUE(test, smmu_gr0_host_write(ARM_SMMU_GR0_sTLBGSYNC));
+	/* Not sCR2, the NSCR0 alias or an ID register */
+	KUNIT_EXPECT_FALSE(test, smmu_gr0_host_write(0x8));
+	KUNIT_EXPECT_FALSE(test, smmu_gr0_host_write(0x400));
+	KUNIT_EXPECT_FALSE(test, smmu_gr0_host_write(ARM_SMMU_GR0_ID0));
+}
+
 static void arm_smmu_pkvm_test_id(struct kunit *test)
 {
 	u32 id0 = ARM_SMMU_ID0_NTS | FIELD_PREP(ARM_SMMU_ID0_NUMSMRG, 24);
@@ -447,8 +457,14 @@ static void arm_smmu_pkvm_test_scm(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture, 0xffff0017));
 	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff0018));
 	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff00ff));
+	/* Nor with any other bit set or clear */
+	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff0100));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0x00000017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0x1ffff0017));
 	/* Whatever the call type and convention */
 	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture32, 0xffff0018));
+	/* SMC32: the upper half of x2 is not an argument */
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture32, 0x1ffff0017));
 	/* Other calls go to firmware, those of other owners too */
 	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, oem, 0xffff0018));
 	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, other, 0xffff0018));
@@ -464,6 +480,7 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_restage),
 	KUNIT_CASE(arm_smmu_pkvm_test_gr1),
 	KUNIT_CASE(arm_smmu_pkvm_test_scr0),
+	KUNIT_CASE(arm_smmu_pkvm_test_gr0_write),
 	KUNIT_CASE(arm_smmu_pkvm_test_id),
 	KUNIT_CASE(arm_smmu_pkvm_test_id_ok),
 	KUNIT_CASE(arm_smmu_pkvm_test_instances),

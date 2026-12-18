@@ -15,6 +15,7 @@
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/wordpart.h>
 
 #include <asm/kvm_asm.h>
 
@@ -245,6 +246,25 @@ static inline u32 smmu_filter_scr0(u32 val)
 }
 
 /*
+ * The other GR0 registers the host may write, those arm-smmu writes: the
+ * fault status, the auxiliary control, TLB invalidation and its sync.
+ */
+static inline bool smmu_gr0_host_write(u32 off)
+{
+	switch (off) {
+	case ARM_SMMU_GR0_sACR:
+	case ARM_SMMU_GR0_sGFSR:
+	case ARM_SMMU_GR0_TLBIVMID:
+	case ARM_SMMU_GR0_TLBIALLNSNH:
+	case ARM_SMMU_GR0_TLBIALLH:
+	case ARM_SMMU_GR0_sTLBGSYNC:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
  * The ID registers the host reads: the groups and banks it has, without
  * 16-bit VMIDs.
  */
@@ -408,18 +428,24 @@ static inline u32 smmu_vote_filter(u32 hw, u32 host, u32 bit)
 
 /*
  * The Qualcomm SCM call that opens the GPU command processor's aperture
- * onto a context bank of the Adreno SMMU: x2 holds the bank.
+ * onto a context bank of the Adreno SMMU: x2 holds the bank, with the
+ * other bits as qcom_scm_set_gpu_smmu_aperture sets them.
  */
 #define SMMU_SCM_CP_APERTURE		0x0c1b
 #define SMMU_SCM_CP_APERTURE_CB		GENMASK(7, 0)
+#define SMMU_SCM_CP_APERTURE_ARG	0xffff0000
 #define SMMU_SCM_EINVAL_ARG		-2
 
 /* Whether a host SMC may go to firmware: the aperture only onto a host bank */
 static inline bool smmu_scm_allowed(const struct smmu_layout *l, u64 func_id,
 				    u64 x2)
 {
-	return ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
-	       ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_CP_APERTURE ||
+	if (ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
+	    ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_CP_APERTURE)
+		return true;
+	if (!ARM_SMCCC_IS_64(func_id))
+		x2 = lower_32_bits(x2);
+	return (x2 & ~SMMU_SCM_CP_APERTURE_CB) == SMMU_SCM_CP_APERTURE_ARG &&
 	       FIELD_GET(SMMU_SCM_CP_APERTURE_CB, x2) < l->cb_host;
 }
 

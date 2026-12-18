@@ -94,7 +94,14 @@ zero and ignore writes:
 - stage-1 context banks are nested on the hypervisor's bank;
 - bypass streams translate through the hypervisor's bank;
 - streams of host stage-2 banks fault, and so do unmatched streams;
-- translation cannot be disabled (sCR0.CLIENTPD).
+- translation cannot be disabled (sCR0.CLIENTPD);
+- writes to GR0 registers that arm-smmu does not write are ignored.
+
+The hypervisor emulates aligned 32-bit loads and stores to the pages it
+traps, here and below. Any other host access to them (another size,
+unaligned, or one without a valid syndrome, such as a load pair) is
+injected back into the host as a data abort, as for any page the
+hypervisor owns.
 
 The host keeps the pages of its own context banks. The arm-smmu driver
 defers its probe of an instance until pKVM is initialised.
@@ -138,8 +145,9 @@ does not see is only noticed at the next change to the mirror or host
 access to the global registers, or at a host read of the power status or
 the reset while the hypervisor holds the reset. The partially resident
 region (PRR) of the Adreno SMMU, in a global register page, is not
-available to the host, and the hypervisor refuses the firmware call that
-would open the GPU command processor's aperture onto its bank.
+available to the host, and the hypervisor passes the firmware call that
+opens the GPU command processor's aperture onto a context bank only for
+a host bank, with the arguments qcom_scm_set_gpu_smmu_aperture uses.
 
 Proxying of Trustzone services
 ------------------------------

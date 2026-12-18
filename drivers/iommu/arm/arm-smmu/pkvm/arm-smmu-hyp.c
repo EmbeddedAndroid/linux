@@ -143,6 +143,7 @@ static size_t smmu_pgsize_idmap(size_t size, u64 paddr, size_t pgsize_bitmap)
 /*
  * Memory is mapped with pages so that an ownership change never splits a
  * block; MMIO with the largest blocks that fit, as it never changes owner.
+ * Unmapping a page of such a block fails rather than leave it mapped.
  */
 static int smmu_idmap(phys_addr_t start, phys_addr_t end, int prot, bool *inval)
 {
@@ -162,6 +163,8 @@ static int smmu_idmap(phys_addr_t start, phys_addr_t end, int prot, bool *inval)
 			iommu_iotlb_gather_init(&gather);
 			done = pgt->ops.unmap_pages(&pgt->ops, start, pgsize,
 						    size / pgsize, &gather);
+			if (!done && pgt->ops.iova_to_phys(&pgt->ops, start))
+				return -EINVAL;
 			if (done)
 				*inval = true;
 			else
@@ -254,6 +257,8 @@ static void smmu_gr0_write(struct arm_smmu_pkvm_smmu *smmu, u32 off, u32 val)
 			return;
 		smmu->s2cr[n] = val;
 		val = smmu_host_s2cr(smmu, val);
+	} else if (!smmu_gr0_host_write(off)) {
+		return;
 	}
 	writel_relaxed(val, smmu->gr0 + off);
 }
