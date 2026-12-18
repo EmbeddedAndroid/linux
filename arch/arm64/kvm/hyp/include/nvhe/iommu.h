@@ -25,6 +25,12 @@ struct pkvm_iommu_ops {
 	 * which would skip the instruction.
 	 */
 	bool (*dabt_handler)(struct user_pt_regs *regs, u64 esr, u64 addr);
+	/*
+	 * Optional, filter a host SMC @func_id that PSCI and FF-A did not
+	 * handle, for firmware calls that reprogram the IOMMU. Return true if
+	 * the call was handled, with its result in @regs.
+	 */
+	bool (*host_smc_handler)(struct user_pt_regs *regs, u64 func_id);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
@@ -38,5 +44,6 @@ void *pkvm_iommu_alloc_pages(u8 order);
 void pkvm_iommu_free_pages(void *ptr);
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr);
+bool pkvm_iommu_host_smc_handler(struct user_pt_regs *regs, u64 func_id);
 
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */
