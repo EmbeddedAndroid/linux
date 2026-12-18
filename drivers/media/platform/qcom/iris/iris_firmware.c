@@ -174,9 +174,31 @@ static void iris_detect_firmware(struct iris_core *core, const char *fw_name,
 	core->iris_firmware_desc = desc;
 }
 
+/*
+ * On platforms whose firmware CPU stream shares the non-pixel context bank
+ * there is no video-firmware bank, but without a hypervisor Linux still owns
+ * that stream and must map the image at IOVA 0 in the non-pixel domain.
+ */
+static struct device *iris_fw_map_dev(struct iris_core *core)
+{
+	const char *backend;
+
+	if (core->fw_dev)
+		return core->fw_dev;
+
+	if (!core->iris_platform_data->fw_in_non_pixel_cb || !core->np_dev)
+		return NULL;
+
+	backend = qcom_pas_get_backend();
+	if (!backend || !strcmp(backend, QCOM_PAS_BACKEND_SCM))
+		return NULL;
+
+	return core->np_dev;
+}
+
 static int iris_load_fw_to_memory(struct iris_core *core)
 {
-	struct device *fw_dev = core->fw_dev ? core->fw_dev : core->dev;
+	struct device *fw_dev = iris_fw_map_dev(core);
 	const struct iris_firmware_desc *desc = NULL;
 	const struct firmware *firmware = NULL;
 	struct qcom_pas_context	*ctx;
@@ -212,7 +234,7 @@ static int iris_load_fw_to_memory(struct iris_core *core)
 		goto err_release_fw;
 	}
 
-	core->pas_ctx->use_tzmem = !!core->fw_dev;
+	core->pas_ctx->use_tzmem = !!fw_dev;
 	ret = qcom_mdt_pas_load(core->pas_ctx, firmware, fw_name, NULL);
 	if (ret)
 		goto err_release_fw;
@@ -247,12 +269,13 @@ err_release_fw:
 
 static void iris_fw_iommu_unmap(struct iris_core *core)
 {
+	struct device *fw_dev = iris_fw_map_dev(core);
 	struct iommu_domain *domain;
 
-	if (!core->fw_dev)
+	if (!fw_dev)
 		return;
 
-	domain = iommu_get_domain_for_dev(core->fw_dev);
+	domain = iommu_get_domain_for_dev(fw_dev);
 	if (domain)
 		iommu_unmap(domain, IRIS_FIRMWARE_START_ADDR, core->pas_ctx->mem_size);
 }

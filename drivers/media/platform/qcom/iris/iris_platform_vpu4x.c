@@ -76,6 +76,7 @@ const struct iris_platform_data kaanapali_data = {
 
 const struct iris_platform_data maili_data = {
 	.firmware_desc_gen2 = &iris_vpu40_p1_s8_gen2_desc,
+	.fw_in_non_pixel_cb = true,
 	.vpu_ops = &iris_vpu4x_ops,
 	.icc_tbl = iris_icc_info_vpu4x,
 	.icc_tbl_size = ARRAY_SIZE(iris_icc_info_vpu4x),

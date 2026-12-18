@@ -58,6 +58,7 @@ static const struct tz_cp_config tz_cp_config_vpu5[] = {
 
 const struct iris_platform_data hawi_data = {
 	.firmware_desc_gen2 = &iris_vpu50_p2_s8_gen2_desc,
+	.fw_in_non_pixel_cb = true,
 	.vpu_ops = &iris_vpu5x_ops,
 	.icc_tbl = iris_icc_info_vpu5,
 	.icc_tbl_size = ARRAY_SIZE(iris_icc_info_vpu5),
