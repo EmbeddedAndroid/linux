@@ -26,6 +26,7 @@
 /* Configuration registers */
 #define ARM_SMMU_GR0_sCR0		0x0
 #define ARM_SMMU_sCR0_VMID16EN		BIT(31)
+#define ARM_SMMU_sCR0_SMCFCFG		BIT(21)
 #define ARM_SMMU_sCR0_BSU		GENMASK(15, 14)
 #define ARM_SMMU_sCR0_FB		BIT(13)
 #define ARM_SMMU_sCR0_PTM		BIT(12)
@@ -130,6 +131,7 @@ enum arm_smmu_cbar_type {
 	CBAR_TYPE_S1_TRANS_S2_TRANS,
 };
 #define ARM_SMMU_CBAR_S1_MEMATTR	GENMASK(15, 12)
+#define ARM_SMMU_CBAR_S2CBNDX		GENMASK(15, 8)
 #define ARM_SMMU_CBAR_S1_MEMATTR_WB	0xf
 #define ARM_SMMU_CBAR_S1_BPSHCFG	GENMASK(9, 8)
 #define ARM_SMMU_CBAR_S1_BPSHCFG_NSH	3
