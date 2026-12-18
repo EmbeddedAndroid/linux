@@ -463,6 +463,15 @@ struct arm_smmu_impl {
 	void (*probe_finalize)(struct arm_smmu_device *smmu, struct device *dev);
 };
 
+#ifdef CONFIG_ARM_SMMU_PKVM
+bool arm_smmu_pkvm_may_probe(phys_addr_t base);
+#else
+static inline bool arm_smmu_pkvm_may_probe(phys_addr_t base)
+{
+	return true;
+}
+#endif
+
 #define INVALID_SMENDX			-1
 #define cfg_smendx(cfg, fw, i) \
 	(i >= fw->num_ids ? INVALID_SMENDX : cfg->smendx[i])
