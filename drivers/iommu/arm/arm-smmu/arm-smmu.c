@@ -2143,6 +2143,11 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return PTR_ERR(smmu->base);
 	smmu->ioaddr = res->start;
 
+	/* Before anything writes to the SMMU */
+	if (!arm_smmu_pkvm_may_probe(smmu->ioaddr))
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for the hypervisor to take over\n");
+
 	/*
 	 * The resource size should effectively match the value of SMMU_TOP;
 	 * stash that temporarily until we know PAGESIZE to validate it with.
