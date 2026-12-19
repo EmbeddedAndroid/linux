@@ -1650,6 +1650,10 @@ int iris_set_slice_count(struct iris_inst *inst, enum platform_inst_fw_cap_type 
 		dev_dbg(inst->core->dev, "slice mode is single slice, ignore setting to fw\n");
 		return 0;
 	}
+	if (!slice_caps) {
+		dev_err(inst->core->dev, "slice mode %u unsupported on this platform\n", slice_mode);
+		return -EINVAL;
+	}
 	if (fps > slice_caps->max_slice_frame_rate ||
 	    (rc_type != HFI_RC_OFF && rc_type != HFI_RC_CBR_CFR &&
 	    rc_type != HFI_RC_CBR_VFR)) {
