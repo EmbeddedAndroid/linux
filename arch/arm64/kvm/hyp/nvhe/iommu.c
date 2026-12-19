@@ -159,9 +159,3 @@ bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 	return pkvm_iommu_ops && pkvm_iommu_ops->dabt_handler &&
 	       pkvm_iommu_ops->dabt_handler(regs, esr, addr);
 }
-
-bool pkvm_iommu_host_smc_handler(struct user_pt_regs *regs, u64 func_id)
-{
-	return pkvm_iommu_ops && pkvm_iommu_ops->host_smc_handler &&
-	       pkvm_iommu_ops->host_smc_handler(regs, func_id);
-}

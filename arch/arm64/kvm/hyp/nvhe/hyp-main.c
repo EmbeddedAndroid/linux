@@ -18,7 +18,6 @@
 #include <asm/kvm_mmu.h>
 
 #include <nvhe/ffa.h>
-#include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/mm.h>
 #include <nvhe/pkvm.h>
@@ -1029,8 +1028,6 @@ static void handle_host_smc(struct kvm_cpu_context *host_ctxt)
 	handled = kvm_host_psci_handler(host_ctxt, func_id);
 	if (!handled)
 		handled = kvm_host_ffa_handler(host_ctxt, func_id);
-	if (!handled)
-		handled = pkvm_iommu_host_smc_handler(&host_ctxt->regs, func_id);
 	if (!handled)
 		default_host_smc_handler(host_ctxt);
 

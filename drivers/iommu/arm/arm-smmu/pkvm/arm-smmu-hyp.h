@@ -8,14 +8,12 @@
 #ifndef __ARM_SMMU_HYP_H
 #define __ARM_SMMU_HYP_H
 
-#include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/types.h>
-#include <linux/wordpart.h>
 
 #include <asm/kvm_asm.h>
 
@@ -61,7 +59,6 @@ struct arm_smmu_pkvm_smmu {
 	 * keeps it powered: the kernel gives the number of context banks.
 	 */
 	u32			nr_cb;
-	bool			qcom_scm;	/* behind Qualcomm firmware */
 
 	void __iomem		*gr0;
 	void __iomem		*gr1;
@@ -386,62 +383,6 @@ static inline bool smmu_gated_id_ok(u32 id1, u64 size, u32 nr_cb, u64 page)
 
 	return FIELD_GET(ARM_SMMU_ID1_NUMCB, id1) == nr_cb &&
 	       (u64)numpage * page * 2 == size;
-}
-
-/*
- * The Qualcomm SCM calls that read or write a register for the normal
- * world, x2 the address: never one of an SMMU the hypervisor took.
- */
-#define SMMU_SCM_IO_READ		0x0501
-#define SMMU_SCM_IO_WRITE		0x0502
-#define SMMU_SCM_EINVAL_ARG		-2
-
-/* Whether a 32-bit access at @addr, aligned or not, touches the SMMU */
-static inline bool smmu_scm_io_hits(u64 addr, u64 base, u64 size)
-{
-	return addr - base < size || base - addr < sizeof(u32);
-}
-
-static inline bool smmu_scm_io_allowed(u64 func_id, const u64 *x, u64 base,
-				       u64 size)
-{
-	if (ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
-	    (ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_IO_READ &&
-	     ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_IO_WRITE))
-		return true;
-	return !smmu_scm_io_hits(lower_32_bits(x[2]), base, size) &&
-	       !smmu_scm_io_hits(x[2], base, size);
-}
-
-/*
- * The Qualcomm SCM call that opens the GPU command processor's aperture
- * onto a context bank of the Adreno SMMU, with its arguments as
- * qcom_scm_set_gpu_smmu_aperture passes them: x1 the argument info, x2
- * the bank and x3-x5 unused.
- */
-#define SMMU_SCM_CP_APERTURE		0x0c1b
-#define SMMU_SCM_CP_APERTURE_ARGINFO	4
-#define SMMU_SCM_CP_APERTURE_CB		GENMASK(7, 0)
-#define SMMU_SCM_CP_APERTURE_ARG	0xffff0000
-#define SMMU_SCM_CP_APERTURE_UNUSED	0xffffffff
-
-/*
- * Whether a host SMC may go to firmware: the aperture only onto a host
- * bank, in that form. @x holds the host's x0-x5. The whole registers are
- * compared for an SMC32 call too, as firmware may read them.
- */
-static inline bool smmu_scm_allowed(const struct smmu_layout *l, u64 func_id,
-				    const u64 *x)
-{
-	if (ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
-	    ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_CP_APERTURE)
-		return true;
-	return x[1] == SMMU_SCM_CP_APERTURE_ARGINFO &&
-	       (x[2] & ~(u64)SMMU_SCM_CP_APERTURE_CB) == SMMU_SCM_CP_APERTURE_ARG &&
-	       FIELD_GET(SMMU_SCM_CP_APERTURE_CB, x[2]) < l->cb_host &&
-	       x[3] == SMMU_SCM_CP_APERTURE_UNUSED &&
-	       x[4] == SMMU_SCM_CP_APERTURE_UNUSED &&
-	       x[5] == SMMU_SCM_CP_APERTURE_UNUSED;
 }
 
 /*

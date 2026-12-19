@@ -86,7 +86,6 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
-	smmu->qcom_scm = of_device_is_compatible(np, "qcom,smmu-500");
 	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
 		return 0;
 

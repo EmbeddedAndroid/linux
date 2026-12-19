@@ -23,14 +23,13 @@
  * at the first host access after the host stopped using it, or after it
  * lost its state, and invalidates shadow changes only while the host uses
  * it. Before it powers the SMMU off, the host disables it (sCR0.CLIENTPD):
- * every stream then faults until it is armed again. The firmware call that
- * opens the GPU command processor's aperture onto a context bank cannot
- * open it onto the shadow bank.
+ * every stream then faults until it is armed again.
  *
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/io-pgtable.h>
+#include <linux/wordpart.h>
 
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_mmu.h>
@@ -705,29 +704,6 @@ static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
- * Qualcomm firmware must not access an SMMU's registers for the host. The
- * command processor of the GPU can write the context bank that the aperture
- * opens onto, which must not be the shadow bank.
- */
-static bool smmu_host_smc_handler(struct user_pt_regs *regs, u64 func_id)
-{
-	struct arm_smmu_pkvm_smmu *smmu;
-
-	if (!smmus_ready)
-		return false;
-	for_each_smmu(smmu) {
-		if ((smmu->qcom_scm &&
-		     !smmu_scm_io_allowed(func_id, regs->regs, smmu->base, smmu->size)) ||
-		    (smmu_power_gated(smmu) &&
-		     !smmu_scm_allowed(&smmu->l, func_id, regs->regs))) {
-			regs->regs[0] = SMMU_SCM_EINVAL_ARG;
-			return true;
-		}
-	}
-	return false;
-}
-
-/*
  * A power-gated instance at init: take its global register pages and its
  * shadow bank's page without touching the SMMU, which may be off. The
  * groups are known once it is armed.
@@ -826,5 +802,4 @@ struct pkvm_iommu_ops arm_smmu_pkvm_ops = {
 	.enable			= smmu_enable,
 	.host_stage2_idmap	= smmu_host_stage2_idmap,
 	.dabt_handler		= smmu_dabt_handler,
-	.host_smc_handler	= smmu_host_smc_handler,
 };
