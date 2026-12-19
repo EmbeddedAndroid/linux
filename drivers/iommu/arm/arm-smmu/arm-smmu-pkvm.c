@@ -75,6 +75,41 @@ static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 	       !of_property_present(np, "clocks");
 }
 
+/*
+ * The streams of the secure world on @np: those of the masters marked
+ * "iommu-protected", disabled ones included, as arm_smmu_of_xlate() reads
+ * them.
+ */
+static int __init arm_smmu_pkvm_add_secure(struct device_node *np,
+					   struct arm_smmu_pkvm_smmu *smmu)
+{
+	struct of_phandle_args args;
+	struct device_node *m;
+	u32 smm;
+
+	for_each_node_with_property(m, "iommu-protected") {
+		if (of_count_phandle_with_args(m, "iommus", "#iommu-cells") != 1 ||
+		    of_parse_phandle_with_args(m, "iommus", "#iommu-cells", 0, &args))
+			goto bad;
+		of_node_put(args.np);
+		if (args.np != np)
+			continue;
+		if (of_property_read_u32(np, "stream-match-mask", &smm))
+			smm = 0;
+		if (smmu->nr_secure == ARM_SMMU_PKVM_MAX_SECURE ||
+		    smmu_secure_stream(args.args, args.args_count, smm,
+				       &smmu->secure[smmu->nr_secure]))
+			goto bad;
+		smmu->nr_secure++;
+	}
+	return 0;
+
+bad:
+	pr_warn("%pOF: iommu-protected stream not supported\n", m);
+	of_node_put(m);
+	return -EINVAL;
+}
+
 static int __init arm_smmu_pkvm_add(struct device_node *np,
 				    struct arm_smmu_pkvm_smmu *smmu)
 {
@@ -86,6 +121,9 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
+	ret = arm_smmu_pkvm_add_secure(np, smmu);
+	if (ret)
+		return ret;
 	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
 		return 0;
 

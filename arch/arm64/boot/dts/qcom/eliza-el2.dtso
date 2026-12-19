@@ -22,10 +22,41 @@
 	status = "disabled";
 };
 
+/ {
+	/* The secure camera stream, as OP-TEE's DT has it under qcom,cam-smmu */
+	cam-smmu-secure {
+		iommus = <&apps_smmu 0x1810 0x420>;
+		iommu-protected;
+		status = "disabled";
+	};
+};
+
 /* Stream of the iris core's own firmware fetches, mapped by Gunyah at EL1 */
 &iris {
 	video-firmware {
 		iommus = <&apps_smmu 0x1942 0x0>;
+	};
+
+	secure-bitstream {
+		iommus = <&apps_smmu 0x1941 0x4>;
+		iommu-protected;
+	};
+
+	secure-non-pixel {
+		iommus = <&apps_smmu 0x1944 0x0>;
+		iommu-protected;
+	};
+
+	secure-pixel {
+		iommus = <&apps_smmu 0x1943 0x0>;
+		iommu-protected;
+	};
+};
+
+&mdss_mdp {
+	secure-fetch {
+		iommus = <&apps_smmu 0x801 0x0>;
+		iommu-protected;
 	};
 };
 
