@@ -148,7 +148,7 @@ static int __init arm_smmu_pkvm_register(void)
 			if (of_device_is_available(np))
 				goto unsupported;
 
-	/* As for the SMMUv3, DMA is isolated through all instances or none */
+	/* DMA is isolated through all instances or none */
 	for_each_compatible_node(np, NULL, "arm,mmu-500") {
 		if (!of_device_is_available(np))
 			continue;

@@ -566,12 +566,11 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 
 /*
  * Check the SMMU and program it from the host's copies. The state the host
- * takes over is read at the first arming that succeeds; @scr0 is sCR0 as
- * the SMMU had it before the hypervisor's first write.
+ * takes over is read at the first arming whose ID checks pass; @scr0 is
+ * sCR0 as the SMMU had it before that arming's first write.
  */
 static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
 {
-	bool first = !smmu->l.smr_host;
 	u32 id0, id1, id2, g;
 	struct smmu_layout l;
 	int ret;
@@ -589,7 +588,10 @@ static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
 		return ret;
 	l.cb_s1 = min(FIELD_GET(ARM_SMMU_ID1_NUMS2CB, id1), l.cb_host);
 
-	if (first) {
+	switch (smmu_gated_boot_act(smmu->snapped, smmu->refused)) {
+	case SMMU_BOOT_REFUSE:
+		return -EBUSY;
+	case SMMU_BOOT_READ:
 		for (g = 0; g < l.smr_host; g++) {
 			smmu->smr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
 			smmu->s2cr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g));
@@ -597,21 +599,23 @@ static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
 		for (g = 0; g < l.cb_host; g++)
 			smmu->cbar[g] = readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(g));
 		smmu->scr0 = scr0;
-		if (smmu_boot_uses_shadow(&l, smmu->smr, smmu->s2cr))
+		/* Only the groups and stage-2 banks change, the rest is set at init */
+		smmu->l.smr_host = l.smr_host;
+		smmu->l.cb_s1 = l.cb_s1;
+		smmu->snapped = true;
+		smmu->refused = smmu_boot_uses_shadow(&l, smmu->smr, smmu->s2cr);
+		if (smmu->refused)
 			return -EBUSY;
-	} else if (l.smr_host != smmu->l.smr_host || l.cb_s1 != smmu->l.cb_s1) {
-		return -EINVAL;
+		break;
+	case SMMU_BOOT_KEEP:
+		if (l.smr_host != smmu->l.smr_host || l.cb_s1 != smmu->l.cb_s1)
+			return -EINVAL;
+		break;
 	}
 
-	/* Only the groups and stage-2 banks change, the rest is set at init */
-	smmu->l.smr_host = l.smr_host;
-	smmu->l.cb_s1 = l.cb_s1;
 	ret = smmu_take_device(smmu);
-	if (ret) {
-		if (first)
-			smmu->l.smr_host = 0;
+	if (ret)
 		return ret;
-	}
 	smmu->held = false;
 	return 0;
 }

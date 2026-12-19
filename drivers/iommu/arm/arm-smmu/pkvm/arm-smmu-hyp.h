@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * State of the pKVM MMU-500 driver, shared with its kernel side, and its
- * register rules, pure functions of register values that KUnit tests.
+ * rules, pure functions that KUnit tests.
  *
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
@@ -77,6 +77,8 @@ struct arm_smmu_pkvm_smmu {
 	/* Power-gated instances */
 	bool			in_use;		/* accessed since the host disabled it */
 	bool			held;		/* blocked, which the SMMU took */
+	bool			snapped;	/* boot state read */
+	bool			refused;	/* firmware left a stream on the shadow bank */
 };
 
 static inline bool smmu_power_gated(const struct arm_smmu_pkvm_smmu *smmu)
@@ -305,8 +307,8 @@ static inline u32 smmu_filter_id(const struct smmu_layout *l, u32 off, u32 val)
 /*
  * Whether an SMMU can walk the shadow stage 2: AArch64 4K granule,
  * coherent walks (the hypervisor does not clean its tables), stream
- * matching, without the security extensions' secure-only accesses, and
- * with a register space of @size bytes that holds every bank ID1 describes.
+ * matching, nested translation, no extended stream IDs, and a register
+ * space of @size bytes that holds every bank ID1 describes.
  */
 static inline bool smmu_id_ok(u32 id0, u32 id1, u32 id2, u64 size, u64 page)
 {
@@ -472,6 +474,24 @@ static inline bool smmu_block_held(int sync, u32 nr_smr, u32 smr_any, u32 scr0)
 {
 	return !sync && nr_smr && !(smr_any & ARM_SMMU_SMR_VALID) &&
 	       smmu_scr0_intact(scr0);
+}
+
+enum smmu_boot_act {
+	SMMU_BOOT_READ,		/* read the state the host takes over */
+	SMMU_BOOT_KEEP,		/* use the copies read before */
+	SMMU_BOOT_REFUSE,	/* firmware left a stream on the shadow bank */
+};
+
+/*
+ * What an arming of a power-gated instance does with its boot state. It is
+ * read once: later armings find the hypervisor's own writes, so a refusal
+ * stands.
+ */
+static inline enum smmu_boot_act smmu_gated_boot_act(bool snapped, bool refused)
+{
+	if (refused)
+		return SMMU_BOOT_REFUSE;
+	return snapped ? SMMU_BOOT_KEEP : SMMU_BOOT_READ;
 }
 
 enum smmu_flush_act {
