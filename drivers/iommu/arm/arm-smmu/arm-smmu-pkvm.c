@@ -70,7 +70,8 @@ static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 	if (!of_dma_is_coherent(np))
 		return false;
 	if (of_device_is_compatible(np, "qcom,adreno-smmu"))
-		return arm_smmu_pkvm_nr_cb(np) > 0;
+		return of_property_present(np, "power-domains") &&
+		       arm_smmu_pkvm_nr_cb(np) > 0;
 	return !of_property_present(np, "power-domains") &&
 	       !of_property_present(np, "clocks");
 }
