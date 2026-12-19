@@ -27,8 +27,10 @@ struct pkvm_iommu_ops {
 	bool (*dabt_handler)(struct user_pt_regs *regs, u64 esr, u64 addr);
 	/*
 	 * Optional, filter a host SMC @func_id that PSCI and FF-A did not
-	 * handle, for firmware calls that reprogram the IOMMU. Return true if
-	 * the call was handled, with its result in @regs.
+	 * handle, for firmware calls that reprogram the IOMMU. Called on any
+	 * CPU with no lock held, also before or without a successful init().
+	 * Return true if the call was handled, with its result in @regs, or
+	 * false to forward it to firmware with @regs as they are.
 	 */
 	bool (*host_smc_handler)(struct user_pt_regs *regs, u64 func_id);
 };

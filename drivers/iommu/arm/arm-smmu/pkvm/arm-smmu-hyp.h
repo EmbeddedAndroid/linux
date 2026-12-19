@@ -428,25 +428,38 @@ static inline u32 smmu_vote_filter(u32 hw, u32 host, u32 bit)
 
 /*
  * The Qualcomm SCM call that opens the GPU command processor's aperture
- * onto a context bank of the Adreno SMMU: x2 holds the bank, with the
- * other bits as qcom_scm_set_gpu_smmu_aperture sets them.
+ * onto a context bank of the Adreno SMMU, with its arguments as
+ * qcom_scm_set_gpu_smmu_aperture passes them: x1 the argument info, x2
+ * the bank and x3-x5 unused.
  */
 #define SMMU_SCM_CP_APERTURE		0x0c1b
+#define SMMU_SCM_CP_APERTURE_ARGINFO	4
 #define SMMU_SCM_CP_APERTURE_CB		GENMASK(7, 0)
 #define SMMU_SCM_CP_APERTURE_ARG	0xffff0000
+#define SMMU_SCM_CP_APERTURE_UNUSED	0xffffffff
 #define SMMU_SCM_EINVAL_ARG		-2
 
-/* Whether a host SMC may go to firmware: the aperture only onto a host bank */
+/*
+ * Whether a host SMC may go to firmware: the aperture only onto a host
+ * bank, in that form. @x holds the host's x0-x5.
+ */
 static inline bool smmu_scm_allowed(const struct smmu_layout *l, u64 func_id,
-				    u64 x2)
+				    const u64 *x)
 {
+	u64 a[5];
+	int i;
+
 	if (ARM_SMCCC_OWNER_NUM(func_id) != ARM_SMCCC_OWNER_SIP ||
 	    ARM_SMCCC_FUNC_NUM(func_id) != SMMU_SCM_CP_APERTURE)
 		return true;
-	if (!ARM_SMCCC_IS_64(func_id))
-		x2 = lower_32_bits(x2);
-	return (x2 & ~SMMU_SCM_CP_APERTURE_CB) == SMMU_SCM_CP_APERTURE_ARG &&
-	       FIELD_GET(SMMU_SCM_CP_APERTURE_CB, x2) < l->cb_host;
+	for (i = 0; i < ARRAY_SIZE(a); i++)
+		a[i] = ARM_SMCCC_IS_64(func_id) ? x[i + 1] : lower_32_bits(x[i + 1]);
+	return a[0] == SMMU_SCM_CP_APERTURE_ARGINFO &&
+	       (a[1] & ~SMMU_SCM_CP_APERTURE_CB) == SMMU_SCM_CP_APERTURE_ARG &&
+	       FIELD_GET(SMMU_SCM_CP_APERTURE_CB, a[1]) < l->cb_host &&
+	       a[2] == SMMU_SCM_CP_APERTURE_UNUSED &&
+	       a[3] == SMMU_SCM_CP_APERTURE_UNUSED &&
+	       a[4] == SMMU_SCM_CP_APERTURE_UNUSED;
 }
 
 enum smmu_settle_act {

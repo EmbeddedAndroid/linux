@@ -426,6 +426,24 @@ static int smmu_probe_device(struct arm_smmu_pkvm_smmu *smmu, struct io_pgtable_
 				1, &smmu->cb);
 }
 
+/* The next-page prefetcher is off, as arm_mmu500_reset() has it for the host */
+static void smmu_shadow_cpre_off(struct arm_smmu_pkvm_smmu *smmu)
+{
+	u32 reg;
+
+	if (!IS_ENABLED(CONFIG_ARM_SMMU_MMU_500_CPRE_ERRATA))
+		return;
+	/* From r2p0, ACTLR writes stick only with the lock clear */
+	reg = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID7);
+	if (FIELD_GET(ARM_SMMU_ID7_MAJOR, reg) >= 2) {
+		reg = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sACR);
+		writel_relaxed(reg & ~ARM_MMU500_ACR_CACHE_LOCK,
+			       smmu->gr0 + ARM_SMMU_GR0_sACR);
+	}
+	reg = readl_relaxed(smmu->cb + ARM_SMMU_CB_ACTLR);
+	writel_relaxed(reg & ~ARM_MMU500_ACTLR_CPRE, smmu->cb + ARM_SMMU_CB_ACTLR);
+}
+
 /*
  * The shadow bank. A fault aborts the transaction without being reported
  * and, with every host bank nested here, must not stall the other
@@ -437,6 +455,7 @@ static void smmu_program_shadow(struct arm_smmu_pkvm_smmu *smmu)
 	u32 cb = smmu->l.cb_shadow;
 
 	writel_relaxed(0, smmu->cb + ARM_SMMU_CB_SCTLR);
+	smmu_shadow_cpre_off(smmu);
 	writel_relaxed(ARM_SMMU_CBA2R_VA64, smmu->gr1 + ARM_SMMU_GR1_CBA2R(cb));
 	writel_relaxed(FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S2_TRANS) |
 		       FIELD_PREP(ARM_SMMU_CBAR_VMID, smmu->l.vmid_shadow),
@@ -565,6 +584,8 @@ static void smmu_hold_reset(struct arm_smmu_pkvm_smmu *smmu)
 
 	writel(smmu_power_read(smmu->gdsc, p->bcr) | SMMU_BCR_BLK_ARES,
 	       smmu->gdsc + offset_in_page(p->bcr));
+	/* In effect before a shadow change completes */
+	readl(smmu->gdsc + offset_in_page(p->bcr));
 	smmu->hyp_reset = true;
 	smmu_gated_lost(smmu);
 }
@@ -869,12 +890,12 @@ static bool smmu_power_access(struct user_pt_regs *regs, u64 esr, u64 addr)
 			writel(val, reg);
 			smmu_gds_settle();
 			/*
-			 * Off, it stays in reset until the host powers it up
-			 * again. Another voter may hold the domain on, the SMMU
-			 * armed.
+			 * It stays in reset until the host powers it up again,
+			 * also while another voter holds the domain on: a
+			 * power cycle by that voter would not be seen.
 			 */
-			if (!smmu_poll(!smmu_gds_on(smmu)))
-				smmu_hold_reset(smmu);
+			smmu_poll(!smmu_gds_on(smmu));
+			smmu_hold_reset(smmu);
 		} else {
 			bool gds_on = smmu_gds_on(smmu);
 
@@ -928,7 +949,7 @@ static bool smmu_host_smc_handler(struct user_pt_regs *regs, u64 func_id)
 		return false;
 	for_each_smmu(smmu) {
 		if (smmu_power_gated(smmu) &&
-		    !smmu_scm_allowed(&smmu->l, func_id, regs->regs[2])) {
+		    !smmu_scm_allowed(&smmu->l, func_id, regs->regs)) {
 			regs->regs[0] = SMMU_SCM_EINVAL_ARG;
 			return true;
 		}

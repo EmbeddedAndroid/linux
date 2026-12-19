@@ -42,6 +42,7 @@
 
 /* Auxiliary Configuration register */
 #define ARM_SMMU_GR0_sACR		0x10
+#define ARM_MMU500_ACR_CACHE_LOCK	BIT(26)
 
 /* Identification registers */
 #define ARM_SMMU_GR0_ID0		0x20
@@ -157,6 +158,7 @@ enum arm_smmu_cbar_type {
 #define ARM_SMMU_SCTLR_M		BIT(0)
 
 #define ARM_SMMU_CB_ACTLR		0x4
+#define ARM_MMU500_ACTLR_CPRE		BIT(1)
 #define ARM_SMMU_GFX_PRR_CFG_LADDR	0x6008
 #define ARM_SMMU_GFX_PRR_CFG_UADDR	0x600C
 

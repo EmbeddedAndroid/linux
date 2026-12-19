@@ -7,6 +7,8 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#define pr_fmt(fmt) "arm-smmu: " fmt
+
 #include <linux/gfp.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -24,29 +26,25 @@ static unsigned int arm_smmu_pkvm_nr;
 /* The hypervisor took them, with the host stage-2 on every CPU, or never will */
 static bool arm_smmu_pkvm_final;
 
-bool arm_smmu_pkvm_may_probe(phys_addr_t base)
+static bool arm_smmu_pkvm_given(phys_addr_t base)
 {
 	unsigned int i;
 
-	if (READ_ONCE(arm_smmu_pkvm_final))
-		return true;
 	for (i = 0; i < arm_smmu_pkvm_nr; i++)
 		if (base == arm_smmu_pkvm_bases[i])
-			return false;
-	return true;
+			return true;
+	return false;
+}
+
+bool arm_smmu_pkvm_may_probe(phys_addr_t base)
+{
+	return READ_ONCE(arm_smmu_pkvm_final) || !arm_smmu_pkvm_given(base);
 }
 
 /* Whether the hypervisor owns the global register pages of the instance */
 bool arm_smmu_pkvm_owns(phys_addr_t base)
 {
-	unsigned int i;
-
-	if (!is_pkvm_initialized())
-		return false;
-	for (i = 0; i < arm_smmu_pkvm_nr; i++)
-		if (base == arm_smmu_pkvm_bases[i])
-			return true;
-	return false;
+	return is_pkvm_initialized() && arm_smmu_pkvm_given(base);
 }
 
 /*
@@ -56,36 +54,45 @@ bool arm_smmu_pkvm_owns(phys_addr_t base)
  */
 static const struct {
 	const char	*compatible;	/* of the GPU clock controller */
+	u32		clk;		/* its index of the SMMU clock vote */
+	u32		gdsc;		/* and of the CX GDSC */
 	u32		vote;		/* GPU_CC_HLOS1_VOTE_GPU_SMMU_CLK */
 	u32		vote_bit;
 	u32		gdscr;		/* GPU_CC_CX_GDSC */
 	u32		gds_hw_ctrl;
 	u32		bcr;		/* GPU_CC_CX_BCR */
 } arm_smmu_pkvm_gpucc[] = {
-	{ "qcom,eliza-gpucc", 0x7000, 0, 0x9110, 0x9124, 0x910c },
+	{ "qcom,eliza-gpucc", 12, 0, 0x7000, 0, 0x9110, 0x9124, 0x910c },
 };
 
 static int __init arm_smmu_pkvm_gpucc_regs(struct device_node *np,
 					   struct arm_smmu_pkvm_power *p)
 {
-	struct device_node *cc;
+	struct of_phandle_args clk, pd;
 	struct resource res;
 	unsigned int i;
 	int ret = -ENODEV;
 
-	/* The hypervisor only votes for the SMMU clock */
+	/* The hypervisor only votes for the SMMU clock, of the CX GDSC */
 	if (of_count_phandle_with_args(np, "clocks", "#clock-cells") != 1 ||
-	    of_property_match_string(np, "clock-names", "hlos"))
+	    of_property_match_string(np, "clock-names", "hlos") ||
+	    of_count_phandle_with_args(np, "power-domains", "#power-domain-cells") != 1)
 		return -ENODEV;
-	cc = of_parse_phandle(np, "clocks", 0);
-	if (!cc)
+	if (of_parse_phandle_with_args(np, "clocks", "#clock-cells", 0, &clk))
 		return -ENODEV;
+	if (of_parse_phandle_with_args(np, "power-domains", "#power-domain-cells", 0, &pd)) {
+		of_node_put(clk.np);
+		return -ENODEV;
+	}
 	for (i = 0; i < ARRAY_SIZE(arm_smmu_pkvm_gpucc); i++) {
 		typeof(arm_smmu_pkvm_gpucc[0]) *r = &arm_smmu_pkvm_gpucc[i];
 
-		if (!of_device_is_compatible(cc, r->compatible))
+		if (!of_device_is_compatible(clk.np, r->compatible))
 			continue;
-		ret = of_address_to_resource(cc, 0, &res);
+		if (pd.np != clk.np || clk.args_count != 1 || clk.args[0] != r->clk ||
+		    pd.args_count != 1 || pd.args[0] != r->gdsc)
+			break;
+		ret = of_address_to_resource(clk.np, 0, &res);
 		if (!ret && max3(r->vote, r->gds_hw_ctrl, max(r->gdscr, r->bcr)) + 4 >
 			    resource_size(&res))
 			ret = -EINVAL;
@@ -98,7 +105,8 @@ static int __init arm_smmu_pkvm_gpucc_regs(struct device_node *np,
 		}
 		break;
 	}
-	of_node_put(cc);
+	of_node_put(pd.np);
+	of_node_put(clk.np);
 	return ret;
 }
 
@@ -152,6 +160,31 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 	return arm_smmu_pkvm_gpucc_regs(np, &smmu->power);
 }
 
+/*
+ * Instances programmed in lockstep, which the driver cannot describe, and
+ * instances that cannot take the 64-bit accesses of the hypervisor.
+ */
+static const char * const arm_smmu_pkvm_unsupported[] __initconst = {
+	"marvell,ap806-smmu-500",
+	"nvidia,smmu-500",
+};
+
+/* The pKVM IOMMU core takes one driver, so the SMMUv3 one is refused */
+static void __init arm_smmu_pkvm_warn_smmu_v3(void)
+{
+	struct device_node *np;
+
+	if (!IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM))
+		return;
+	for_each_compatible_node(np, NULL, "arm,smmu-v3") {
+		if (of_device_is_available(np)) {
+			pr_warn("%pOF: left to the host, DMA not isolated\n", np);
+			of_node_put(np);
+			return;
+		}
+	}
+}
+
 static int __init arm_smmu_pkvm_register(void)
 {
 	struct arm_smmu_pkvm_smmu *smmus;
@@ -163,10 +196,10 @@ static int __init arm_smmu_pkvm_register(void)
 	if (!is_protected_kvm_enabled())
 		return 0;
 
-	/* Instances programmed in lockstep, which the driver cannot describe */
-	for_each_compatible_node(np, NULL, "nvidia,smmu-500")
-		if (of_device_is_available(np))
-			goto unsupported;
+	for (i = 0; i < ARRAY_SIZE(arm_smmu_pkvm_unsupported); i++)
+		for_each_compatible_node(np, NULL, arm_smmu_pkvm_unsupported[i])
+			if (of_device_is_available(np))
+				goto unsupported;
 
 	/* As for the SMMUv3, DMA is isolated through all instances or none */
 	for_each_compatible_node(np, NULL, "arm,mmu-500") {
@@ -211,6 +244,7 @@ static int __init arm_smmu_pkvm_register(void)
 					 host_s2_pgtable_pages());
 	if (ret)
 		goto out_free;
+	arm_smmu_pkvm_warn_smmu_v3();
 
 	/* The array belongs to the hypervisor once KVM is initialised */
 	kvm_hyp_arm_smmu_pkvm_smmus = smmus;

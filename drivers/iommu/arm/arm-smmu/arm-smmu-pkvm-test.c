@@ -373,8 +373,10 @@ static void arm_smmu_pkvm_test_gated_settle(struct kunit *test)
 			SMMU_SETTLE_NONE);
 	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, true, true, false, true),
 			SMMU_SETTLE_NONE);
-	/* Powered off by the host, held on by another voter */
+	/* Powered off by the host, held on by another voter: the reset stays */
 	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, true, true, false, false),
+			SMMU_SETTLE_NONE);
+	KUNIT_EXPECT_EQ(test, smmu_settle_decide(true, true, true, false, true),
 			SMMU_SETTLE_NONE);
 
 	/* Out of reset: armed, blocked or back in reset */
@@ -439,6 +441,14 @@ static void arm_smmu_pkvm_test_gated_id(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smmu_gated_id_ok(id1, SZ_512K, 25, SZ_4K));
 }
 
+/* An SCM call with x1-x5 as qcom_scm_set_gpu_smmu_aperture() passes them */
+static bool smmu_scm(const struct smmu_layout *l, u64 func_id, u64 x2)
+{
+	u64 x[6] = { func_id, 4, x2, 0xffffffff, 0xffffffff, 0xffffffff };
+
+	return smmu_scm_allowed(l, func_id, x);
+}
+
 static void arm_smmu_pkvm_test_scm(struct kunit *test)
 {
 	u32 aperture = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
@@ -449,26 +459,40 @@ static void arm_smmu_pkvm_test_scm(struct kunit *test)
 				     ARM_SMCCC_OWNER_OEM, SMMU_SCM_CP_APERTURE);
 	u32 other = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
 				       ARM_SMCCC_OWNER_SIP, 0x0c1c);
+	u64 x[6] = { aperture, 4, 0xffff0017, 0xffffffff, 0xffffffff, 0xffffffff };
 	struct smmu_layout l;
+	int i;
 
 	smmu_layout(test, &l);
 	/* As qcom_scm_set_gpu_smmu_aperture() passes the bank */
-	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture, 0xffff0000));
-	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture, 0xffff0017));
-	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff0018));
-	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff00ff));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, aperture, 0xffff0000));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, aperture, 0xffff0017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture, 0xffff0018));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture, 0xffff00ff));
 	/* Nor with any other bit set or clear */
-	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0xffff0100));
-	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0x00000017));
-	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, 0x1ffff0017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture, 0xffff0100));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture, 0x00000017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture, 0x1ffff0017));
+	/* Nor with other argument info or other unused arguments */
+	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture, x));
+	for (i = 1; i < ARRAY_SIZE(x); i++) {
+		if (i == 2)
+			continue;
+		x[i] ^= BIT(i);
+		KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, x));
+		x[i] ^= BIT(i) | BIT_ULL(32);
+		KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, x));
+		/* SMC32: the upper halves are not arguments */
+		KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture32, x));
+		x[i] ^= BIT_ULL(32);
+	}
 	/* Whatever the call type and convention */
-	KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture32, 0xffff0018));
-	/* SMC32: the upper half of x2 is not an argument */
-	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture32, 0x1ffff0017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture32, 0xffff0018));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, aperture32, 0x1ffff0017));
 	/* Other calls go to firmware, those of other owners too */
-	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, oem, 0xffff0018));
-	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, other, 0xffff0018));
-	KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, PSCI_0_2_FN64_CPU_ON, 0x18));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, oem, 0xffff0018));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, other, 0xffff0018));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, PSCI_0_2_FN64_CPU_ON, 0x18));
 }
 
 static struct kunit_case arm_smmu_pkvm_test_cases[] = {
