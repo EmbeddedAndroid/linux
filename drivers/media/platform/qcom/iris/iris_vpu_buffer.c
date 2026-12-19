@@ -4,6 +4,7 @@
  */
 
 #include "iris_instance.h"
+#include "iris_utils.h"
 #include "iris_vpu_buffer.h"
 #include "iris_hfi_gen1_defines.h"
 #include "iris_hfi_gen2_defines.h"
@@ -2135,7 +2136,7 @@ static u32 hfi_vpu4x_buffer_line_vp9d(u32 frame_width, u32 frame_height, u32 _yu
 }
 
 static u32 hfi_vpu4x_buffer_line_h265d(u32 frame_width, u32 frame_height, bool is_opb,
-				       u32 num_vpp_pipes)
+				       bool is_10bit, u32 num_vpp_pipes)
 {
 	u32 num_lcu_per_pipe, se_left_lb, vsp_left_lb, top_lb, qp_size;
 	u32 fe_left_lb = 0, dpb_obp = 0, lcu_size = LCU_SIZE_16;
@@ -2159,7 +2160,8 @@ static u32 hfi_vpu4x_buffer_line_h265d(u32 frame_width, u32 frame_height, bool i
 	}
 
 	if (is_opb)
-		dpb_obp = size_dpb_opb(frame_height, lcu_size) * num_vpp_pipes;
+		dpb_obp = size_dpb_opb(frame_height, lcu_size) * num_vpp_pipes *
+			  (is_10bit ? 2 : 1);
 
 	se_left_lb = max3(((frame_height + LCU_SIZE_16 - 1) / H265_MIN_SE_CTRL_BLOCK_SIZE) *
 			  MAX_SE_NBR_CTRL_LCU16_LINE_BUFFER_SIZE,
@@ -2198,6 +2200,7 @@ static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
 	struct v4l2_format *f = inst->fmt_src;
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
+	bool is_10bit = iris_fmt_is_10bit(inst->fmt_dst->fmt.pix_mp.pixelformat);
 	bool is_opb = false;
 
 	if (iris_split_mode_enabled(inst))
@@ -2206,7 +2209,8 @@ static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
 	if (inst->codec == V4L2_PIX_FMT_H264)
 		return hfi_buffer_line_h264d(width, height, is_opb, num_vpp_pipes);
 	else if (inst->codec == V4L2_PIX_FMT_HEVC)
-		return hfi_vpu4x_buffer_line_h265d(width, height, is_opb, num_vpp_pipes);
+		return hfi_vpu4x_buffer_line_h265d(width, height, is_opb, is_10bit,
+						   num_vpp_pipes);
 	else if (inst->codec == V4L2_PIX_FMT_VP9)
 		return hfi_vpu4x_buffer_line_vp9d(width, height, out_min_count, is_opb,
 						  num_vpp_pipes);
