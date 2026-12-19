@@ -465,10 +465,16 @@ struct arm_smmu_impl {
 
 #ifdef CONFIG_ARM_SMMU_PKVM
 bool arm_smmu_pkvm_may_probe(phys_addr_t base);
+bool arm_smmu_pkvm_owns(phys_addr_t base);
 #else
 static inline bool arm_smmu_pkvm_may_probe(phys_addr_t base)
 {
 	return true;
+}
+
+static inline bool arm_smmu_pkvm_owns(phys_addr_t base)
+{
+	return false;
 }
 #endif
 

@@ -12,6 +12,7 @@
 #include <linux/gfp.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_irq.h>
 
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
@@ -25,26 +26,55 @@ static unsigned int arm_smmu_pkvm_nr;
 /* The hypervisor took them, with the host stage-2 on every CPU, or never will */
 static bool arm_smmu_pkvm_final;
 
-bool arm_smmu_pkvm_may_probe(phys_addr_t base)
+static bool arm_smmu_pkvm_given(phys_addr_t base)
 {
 	unsigned int i;
 
-	if (READ_ONCE(arm_smmu_pkvm_final))
-		return true;
 	for (i = 0; i < arm_smmu_pkvm_nr; i++)
 		if (base == arm_smmu_pkvm_bases[i])
-			return false;
-	return true;
+			return true;
+	return false;
+}
+
+bool arm_smmu_pkvm_may_probe(phys_addr_t base)
+{
+	return READ_ONCE(arm_smmu_pkvm_final) || !arm_smmu_pkvm_given(base);
+}
+
+/* Whether the hypervisor owns the global register pages of the instance */
+bool arm_smmu_pkvm_owns(phys_addr_t base)
+{
+	return is_pkvm_initialized() && arm_smmu_pkvm_given(base);
+}
+
+/* The bindings give the Adreno SMMU one context interrupt per bank */
+static int __init arm_smmu_pkvm_nr_cb(struct device_node *np)
+{
+	u32 nr_global;
+	int nr_irq;
+
+	if (of_property_read_u32(np, "#global-interrupts", &nr_global))
+		return -EINVAL;
+	nr_irq = of_irq_count(np);
+	return nr_irq > 0 && (u32)nr_irq > nr_global ? nr_irq - nr_global : -EINVAL;
 }
 
 /*
  * The hypervisor reads an SMMU when KVM initialises, so it cannot take one
  * in a power domain or with clocks that the kernel may have turned off by
- * then. It does not clean its page tables either.
+ * then, but for the Adreno SMMU, which it programs at the first host access
+ * once the host powered it up and blocks when runtime PM suspends it. It
+ * does not clean its page tables either.
  */
 static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 {
-	return of_dma_is_coherent(np) && !of_property_present(np, "power-domains") &&
+	if (!of_dma_is_coherent(np))
+		return false;
+	if (of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return IS_ENABLED(CONFIG_PM) &&
+		       of_property_present(np, "power-domains") &&
+		       arm_smmu_pkvm_nr_cb(np) > 0;
+	return !of_property_present(np, "power-domains") &&
 	       !of_property_present(np, "clocks");
 }
 
@@ -59,6 +89,13 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
+	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return 0;
+
+	ret = arm_smmu_pkvm_nr_cb(np);
+	if (ret < 0)
+		return ret;
+	smmu->nr_cb = ret;
 	return 0;
 }
 

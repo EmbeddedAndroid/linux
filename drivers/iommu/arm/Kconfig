@@ -93,7 +93,8 @@ config ARM_SMMU_PKVM_KUNIT_TEST
 	help
 	  Enable this option to unit-test the rules of the pKVM MMU-500
 	  driver: what the host reads and writes of the global registers,
-	  the layout of context banks and the checks of the instances.
+	  the layout of context banks, the checks of the instances and the
+	  handling of a power-gated instance.
 
 	  If unsure, say N.
 endif

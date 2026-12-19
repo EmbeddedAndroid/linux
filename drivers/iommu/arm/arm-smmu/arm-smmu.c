@@ -2307,6 +2307,12 @@ static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
 {
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
 
+	/*
+	 * pKVM only takes an SMMU in a power domain if it can program it
+	 * after a power loss: it blocks it until the next register access.
+	 */
+	if (smmu->dev->pm_domain && arm_smmu_pkvm_owns(smmu->ioaddr))
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
 	clk_bulk_disable(smmu->num_clks, smmu->clks);
 
 	return 0;
