@@ -22,7 +22,7 @@
 	status = "disabled";
 };
 
-/ {
+&{/} {
 	/* The secure camera stream, as OP-TEE's DT has it under qcom,cam-smmu */
 	cam-smmu-secure {
 		iommus = <&apps_smmu 0x1810 0x420>;
