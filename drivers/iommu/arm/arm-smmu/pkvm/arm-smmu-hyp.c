@@ -557,7 +557,9 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 
 	/* The shadow and sCR0 alone can read back intact: trusted once done */
 	smmu->armed = false;
-	smmu_program_shadow(smmu);
+	/* Host banks may still be nested on an intact shadow: keep it on */
+	if (!smmu_shadow_ok(smmu))
+		smmu_program_shadow(smmu);
 	if (!smmu_shadow_ok(smmu))
 		return -EBUSY;
 	/*
