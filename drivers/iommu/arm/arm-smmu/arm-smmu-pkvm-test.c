@@ -30,8 +30,8 @@ static void arm_smmu_pkvm_test_layout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.smr_host, 24);
 	KUNIT_EXPECT_EQ(test, l.cb_host, 24);
 	KUNIT_EXPECT_EQ(test, l.cb_shadow, 24);
+	KUNIT_EXPECT_EQ(test, l.cb_s1, 0);
 	KUNIT_EXPECT_EQ(test, l.vmid_shadow, 255);
-	KUNIT_EXPECT_EQ(test, l.host_vmids, 255);
 
 	KUNIT_EXPECT_EQ(test, smmu_layout_init(0, 25, &l), -ENOSPC);
 	KUNIT_EXPECT_EQ(test, smmu_layout_init(24, 1, &l), -ENOSPC);
@@ -66,18 +66,49 @@ static void arm_smmu_pkvm_test_boot_shadow(struct kunit *test)
 
 static void arm_smmu_pkvm_test_shadow(struct kunit *test)
 {
-	u32 cbar = CBAR(CBAR_TYPE_S2_TRANS, 255);
+	const struct smmu_shadow_regs ok = {
+		.ttbr0	= 0x81234000,
+		.cbar	= CBAR(CBAR_TYPE_S2_TRANS, 255),
+		.tcr	= 0x80023510,
+		.sctlr	= ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_HUPCF,
+	};
+	u32 blocks = ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG;
+	struct smmu_shadow_regs r;
 	struct smmu_layout l;
 
 	smmu_layout(test, &l);
-	KUNIT_EXPECT_TRUE(test, smmu_shadow_intact(&l, cbar, 0x81234000, 0x81234000));
+	KUNIT_EXPECT_TRUE(test, smmu_shadow_intact(&l, &ok, 0x81234000, 0x80023510));
 	/* Ignored writes, or a bank that lost its state */
-	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, 0, 0, 0x81234000));
-	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, cbar, 0, 0x81234000));
-	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, CBAR(CBAR_TYPE_S2_TRANS, 1),
-						    0x81234000, 0x81234000));
-	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 255),
-						    0x81234000, 0x81234000));
+	r = (struct smmu_shadow_regs){};
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	r = ok;
+	r.ttbr0 = 0;
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	r = ok;
+	r.cbar = CBAR(CBAR_TYPE_S2_TRANS, 1);
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	r.cbar = CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 255);
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	/* RES1 as the SMMU reads it back */
+	r = ok;
+	r.tcr &= ~ARM_SMMU_VTCR_RES1;
+	KUNIT_EXPECT_TRUE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	/* Another translation regime, or translation off in the bank */
+	r.tcr = 0;
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	r = ok;
+	r.tcr ^= ARM_SMMU_VTCR_SL0;
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	r = ok;
+	r.sctlr = ARM_SMMU_SCTLR_HUPCF;
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+
+	/* sCR0 as programmed, and as a reset leaves it */
+	KUNIT_EXPECT_TRUE(test, smmu_scr0_intact(blocks | ARM_SMMU_sCR0_GFRE));
+	KUNIT_EXPECT_FALSE(test, smmu_scr0_intact(blocks | ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_FALSE(test, smmu_scr0_intact(ARM_SMMU_sCR0_USFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_scr0_intact(ARM_SMMU_sCR0_SMCFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_scr0_intact(0));
 }
 
 static void arm_smmu_pkvm_test_cbar(struct kunit *test)
@@ -85,10 +116,12 @@ static void arm_smmu_pkvm_test_cbar(struct kunit *test)
 	struct smmu_layout l;
 	u32 irq = FIELD_PREP(ARM_SMMU_CBAR_IRPTNDX, 7);
 	u32 nested = irq | FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S1_TRANS_S2_TRANS) |
-		     FIELD_PREP(ARM_SMMU_CBAR_S2CBNDX, 24);
+		     FIELD_PREP(ARM_SMMU_CBAR_S2CBNDX, 24) | FIELD_PREP(ARM_SMMU_CBAR_VMID, 255);
+	u32 s2_fault = FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S1_TRANS_S2_FAULT) |
+		       FIELD_PREP(ARM_SMMU_CBAR_VMID, 255);
 
 	smmu_layout(test, &l);
-	/* Every stage-1 bank is nested on the shadow, its interrupt kept */
+	/* Every stage-1 bank is nested on the shadow with its VMID, interrupt kept */
 	KUNIT_EXPECT_EQ(test, smmu_filter_cbar(&l, irq | CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 0)),
 			nested);
 	KUNIT_EXPECT_EQ(test, smmu_filter_cbar(&l, irq | CBAR(CBAR_TYPE_S1_TRANS_S2_FAULT, 3)),
@@ -97,12 +130,10 @@ static void arm_smmu_pkvm_test_cbar(struct kunit *test)
 						   FIELD_PREP(ARM_SMMU_CBAR_S2CBNDX, 5)),
 			nested);
 
-	/* A stage-2 bank keeps its VMID, but never the shadow's */
-	KUNIT_EXPECT_EQ(test, smmu_filter_cbar(&l, CBAR(CBAR_TYPE_S2_TRANS, 5)),
-			CBAR(CBAR_TYPE_S2_TRANS, 5));
-	KUNIT_EXPECT_NE(test, FIELD_GET(ARM_SMMU_CBAR_VMID,
-					smmu_filter_cbar(&l, CBAR(CBAR_TYPE_S2_TRANS, 255))),
-			255);
+	/* A host stage-2 bank is never one in the hardware: it faults at stage 2 */
+	KUNIT_EXPECT_EQ(test, smmu_filter_cbar(&l, CBAR(CBAR_TYPE_S2_TRANS, 5)), s2_fault);
+	KUNIT_EXPECT_EQ(test, smmu_filter_cbar(&l, irq | CBAR(CBAR_TYPE_S2_TRANS, 255)),
+			irq | s2_fault);
 }
 
 static void arm_smmu_pkvm_test_s2cr(struct kunit *test)
@@ -118,8 +149,23 @@ static void arm_smmu_pkvm_test_s2cr(struct kunit *test)
 			S2CR(S2CR_TYPE_TRANS, 24));
 	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 3)),
 			S2CR(S2CR_TYPE_TRANS, 3));
+	/* Only the fields arm-smmu writes */
+	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 3) |
+					       FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG,
+							  S2CR_PRIVCFG_PRIV) |
+					       ARM_SMMU_S2CR_EXIDVALID | GENMASK(31, 26) |
+					       GENMASK(23, 18)),
+			S2CR(S2CR_TYPE_TRANS, 3) |
+			FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, S2CR_PRIVCFG_PRIV));
 	/* Host stage-2 banks cannot be nested */
 	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 4)), fault);
+	/* Nor banks that only do stage 2, whatever their CBAR says */
+	l.cb_s1 = 4;
+	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 3)), fault);
+	cbar[5] = CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 0);
+	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 5)),
+			S2CR(S2CR_TYPE_TRANS, 5));
+	l.cb_s1 = 0;
 	/* Banks the host does not have */
 	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 24)), fault);
 	KUNIT_EXPECT_EQ(test, smmu_filter_s2cr(&l, cbar, S2CR(S2CR_TYPE_TRANS, 200)), fault);
@@ -202,16 +248,25 @@ static void arm_smmu_pkvm_test_gr0_write(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smmu_gr0_host_write(0x8));
 	KUNIT_EXPECT_FALSE(test, smmu_gr0_host_write(0x400));
 	KUNIT_EXPECT_FALSE(test, smmu_gr0_host_write(ARM_SMMU_GR0_ID0));
+
+	/* sACR: what arm_mmu500_reset() changes, the rest stays */
+	KUNIT_EXPECT_EQ(test, smmu_filter_sacr(ARM_MMU500_ACR_CACHE_LOCK | BIT(3),
+					       ARM_MMU500_ACR_S2CRB_TLBEN |
+					       ARM_MMU500_ACR_SMTNMB_TLBEN | BIT(0)),
+			ARM_MMU500_ACR_S2CRB_TLBEN | ARM_MMU500_ACR_SMTNMB_TLBEN | BIT(3));
+	KUNIT_EXPECT_EQ(test, smmu_filter_sacr(0, ~0U), SMMU_SACR_HOST);
 }
 
 static void arm_smmu_pkvm_test_id(struct kunit *test)
 {
-	u32 id0 = ARM_SMMU_ID0_NTS | FIELD_PREP(ARM_SMMU_ID0_NUMSMRG, 24);
+	u32 id0 = ARM_SMMU_ID0_S1TS | ARM_SMMU_ID0_SMS | FIELD_PREP(ARM_SMMU_ID0_NUMSMRG, 24);
 	u32 id1 = FIELD_PREP(ARM_SMMU_ID1_NUMCB, 25) | FIELD_PREP(ARM_SMMU_ID1_NUMS2CB, 25);
 	struct smmu_layout l;
 
 	smmu_layout(test, &l);
-	KUNIT_EXPECT_EQ(test, smmu_filter_id(&l, ARM_SMMU_GR0_ID0, id0), id0);
+	/* Stage 1 only: the host never gets a stage-2 or nested bank */
+	KUNIT_EXPECT_EQ(test, smmu_filter_id(&l, ARM_SMMU_GR0_ID0,
+					     id0 | ARM_SMMU_ID0_S2TS | ARM_SMMU_ID0_NTS), id0);
 	KUNIT_EXPECT_EQ(test, smmu_filter_id(&l, ARM_SMMU_GR0_ID1, id1),
 			FIELD_PREP(ARM_SMMU_ID1_NUMCB, 24) |
 			FIELD_PREP(ARM_SMMU_ID1_NUMS2CB, 24));
@@ -244,6 +299,11 @@ static void arm_smmu_pkvm_test_id_ok(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smmu_id_ok(id0 & ~ARM_SMMU_ID0_CTTW, id1, id2, size, SZ_4K));
 	KUNIT_EXPECT_FALSE(test, smmu_id_ok(id0, id1, ARM_SMMU_ID2_PTFS_64K, size, SZ_4K));
 	KUNIT_EXPECT_FALSE(test, smmu_id_ok(id0, id1, id2, 280 * SZ_4K, SZ_4K));
+	/* More stage-2-only banks than banks */
+	KUNIT_EXPECT_TRUE(test, smmu_id_ok(id0, id1 | FIELD_PREP(ARM_SMMU_ID1_NUMS2CB, 25), id2,
+					   size, SZ_4K));
+	KUNIT_EXPECT_FALSE(test, smmu_id_ok(id0, id1 | FIELD_PREP(ARM_SMMU_ID1_NUMS2CB, 26), id2,
+					    size, SZ_4K));
 	KUNIT_EXPECT_TRUE(test, smmu_id_ok(id0, id1, id2, 281 * SZ_4K, SZ_4K));
 
 	KUNIT_EXPECT_EQ(test, smmu_id_size_to_bits(0), 32);
@@ -356,6 +416,7 @@ static void arm_smmu_pkvm_test_block_held(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_CLIENTPD));
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, blocks | ARM_SMMU_sCR0_CLIENTPD));
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_SMCFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_USFCFG));
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ~0U));
 }
 
@@ -425,17 +486,65 @@ static void arm_smmu_pkvm_test_scm(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, x));
 		x[i] ^= BIT(i) | BIT_ULL(32);
 		KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture, x));
-		/* SMC32: the upper halves are not arguments */
-		KUNIT_EXPECT_TRUE(test, smmu_scm_allowed(&l, aperture32, x));
+		/* SMC32 too: firmware may read the whole register */
+		KUNIT_EXPECT_FALSE(test, smmu_scm_allowed(&l, aperture32, x));
 		x[i] ^= BIT_ULL(32);
 	}
 	/* Whatever the call type and convention */
 	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture32, 0xffff0018));
-	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, aperture32, 0x1ffff0017));
+	KUNIT_EXPECT_FALSE(test, smmu_scm(&l, aperture32, 0x1ffff0017));
+	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, aperture32, 0xffff0017));
 	/* Other calls go to firmware, those of other owners too */
 	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, oem, 0xffff0018));
 	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, other, 0xffff0018));
 	KUNIT_EXPECT_TRUE(test, smmu_scm(&l, PSCI_0_2_FN64_CPU_ON, 0x18));
+}
+
+static void arm_smmu_pkvm_test_scm_io(struct kunit *test)
+{
+	u32 rd = ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64,
+				    ARM_SMCCC_OWNER_SIP, SMMU_SCM_IO_READ);
+	u32 wr = ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64,
+				    ARM_SMCCC_OWNER_SIP, SMMU_SCM_IO_WRITE);
+	u32 wr32 = ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32,
+				      ARM_SMCCC_OWNER_SIP, SMMU_SCM_IO_WRITE);
+	u64 x[6] = { wr, 2, 0x15000000, 0 };
+
+	/* Into the SMMU at 0x15000000, 1 MiB: refused */
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(rd, x, 0x15000000, SZ_1M));
+	x[2] = 0x150ffffc;
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	/* The low half, which firmware may take, or the whole register */
+	x[2] = BIT_ULL(32) | 0x15000000;
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr32, x, 0x15000000, SZ_1M));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr, x, 0x115000000, SZ_1M));
+	x[2] = BIT_ULL(32) | 0x16000000;
+	KUNIT_EXPECT_TRUE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	x[2] = 0x15000000;
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr32, x, 0x15000000, SZ_1M));
+	/* Elsewhere, or another call */
+	x[2] = 0x15100000;
+	KUNIT_EXPECT_TRUE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	x[2] = 0x14fffffc;
+	KUNIT_EXPECT_TRUE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	/* Unaligned into the first or past the last register, or wrapping */
+	x[2] = 0x14fffffd;
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	x[2] = 0x150fffff;
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(rd, x, 0x15000000, SZ_1M));
+	x[2] = U64_MAX - 1;
+	KUNIT_EXPECT_FALSE(test, smmu_scm_io_allowed(wr, x, 0, SZ_1M));
+	x[2] = U64_MAX - 3;
+	KUNIT_EXPECT_TRUE(test, smmu_scm_io_allowed(wr, x, 0x15000000, SZ_1M));
+	x[2] = 0x15000000;
+	KUNIT_EXPECT_TRUE(test, smmu_scm_io_allowed(PSCI_0_2_FN64_CPU_ON, x, 0x15000000, SZ_1M));
+	KUNIT_EXPECT_TRUE(test, smmu_scm_io_allowed(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,
+								       ARM_SMCCC_SMC_64,
+								       ARM_SMCCC_OWNER_OEM,
+								       SMMU_SCM_IO_WRITE),
+						    x, 0x15000000, SZ_1M));
 }
 
 static struct kunit_case arm_smmu_pkvm_test_cases[] = {
@@ -458,6 +567,7 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_park),
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_id),
 	KUNIT_CASE(arm_smmu_pkvm_test_scm),
+	KUNIT_CASE(arm_smmu_pkvm_test_scm_io),
 	{}
 };
 

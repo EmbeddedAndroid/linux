@@ -43,6 +43,8 @@
 /* Auxiliary Configuration register */
 #define ARM_SMMU_GR0_sACR		0x10
 #define ARM_MMU500_ACR_CACHE_LOCK	BIT(26)
+#define ARM_MMU500_ACR_S2CRB_TLBEN	BIT(10)
+#define ARM_MMU500_ACR_SMTNMB_TLBEN	BIT(8)
 
 /* Identification registers */
 #define ARM_SMMU_GR0_ID0		0x20

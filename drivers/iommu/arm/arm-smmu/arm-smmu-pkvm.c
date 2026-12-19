@@ -86,6 +86,7 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
+	smmu->qcom_scm = of_device_is_compatible(np, "qcom,smmu-500");
 	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
 		return 0;
 
@@ -105,20 +106,30 @@ static const char * const arm_smmu_pkvm_unsupported[] __initconst = {
 	"nvidia,smmu-500",
 };
 
-/* The pKVM IOMMU core takes one driver, so the SMMUv3 one is refused */
-static void __init arm_smmu_pkvm_warn_smmu_v3(void)
+/*
+ * Other SMMUs the hypervisor does not take: the pKVM IOMMU core takes one
+ * driver, so not an SMMUv3 either.
+ */
+static const struct of_device_id arm_smmu_pkvm_others[] __initconst = {
+	{ .compatible = "arm,mmu-400" },
+	{ .compatible = "arm,mmu-401" },
+	{ .compatible = "arm,smmu-v1" },
+	{ .compatible = "arm,smmu-v2" },
+	{ .compatible = "arm,smmu-v3" },
+	{ .compatible = "cavium,smmu-v2" },
+	{ .compatible = "qcom,msm-iommu-v1" },
+	{ .compatible = "qcom,msm-iommu-v2" },
+	{ .compatible = "qcom,smmu-v2" },
+	{ }
+};
+
+static void __init arm_smmu_pkvm_warn_others(void)
 {
 	struct device_node *np;
 
-	if (!IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM))
-		return;
-	for_each_compatible_node(np, NULL, "arm,smmu-v3") {
-		if (of_device_is_available(np)) {
+	for_each_matching_node(np, arm_smmu_pkvm_others)
+		if (of_device_is_available(np))
 			pr_warn("%pOF: left to the host, DMA not isolated\n", np);
-			of_node_put(np);
-			return;
-		}
-	}
 }
 
 static int __init arm_smmu_pkvm_register(void)
@@ -180,7 +191,7 @@ static int __init arm_smmu_pkvm_register(void)
 					 host_s2_pgtable_pages());
 	if (ret)
 		goto out_free;
-	arm_smmu_pkvm_warn_smmu_v3();
+	arm_smmu_pkvm_warn_others();
 
 	/* The array belongs to the hypervisor once KVM is initialised */
 	kvm_hyp_arm_smmu_pkvm_smmus = smmus;

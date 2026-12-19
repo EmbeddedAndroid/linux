@@ -90,12 +90,20 @@ as a stage-2 bank walking a mirror of the host stage-2. Host accesses
 to GR0 and GR1 are emulated, the other global register pages read as
 zero and ignore writes:
 
-- the host sees one context bank less and no 16-bit VMIDs;
-- stage-1 context banks are nested on the hypervisor's bank;
+- the host sees one context bank less, stage 1 only and no 16-bit VMIDs;
+- stage-1 context banks are nested on the hypervisor's bank, with its
+  VMID;
 - bypass streams translate through the hypervisor's bank;
-- streams of host stage-2 banks fault, and so do unmatched streams;
+- a host stage-2 bank becomes a stage-1 bank with stage 2 faulting, and
+  its streams fault, as do those of banks that only do stage 2 and
+  unmatched streams;
 - translation cannot be disabled (sCR0.CLIENTPD);
-- writes to GR0 registers that arm-smmu does not write are ignored.
+- writes to GR0 registers that arm-smmu does not write are ignored, and
+  of those it writes, sACR and S2CR keep only the fields arm-smmu sets.
+
+The firmware calls that read or write a register for the host
+(Qualcomm SCM IO) are refused for an address in an MMU-500 the
+hypervisor took.
 
 The hypervisor emulates aligned 32-bit loads and stores to the pages it
 traps, here and below. Any other host access to them (another size,
@@ -114,8 +122,9 @@ if their register ranges are misaligned or overlap, if the description
 of the Adreno SMMU (below) is not one the driver supports, or if
 "kvm-arm.iommu_pgt_mem" is too small for a mirror of the host stage-2.
 The hypervisor takes one IOMMU driver, so once the MMU-500 driver is
-registered, an SMMUv3 on the same system is left to the host. pKVM
-fails to initialise if an instance it takes does not support the
+registered, an SMMUv3 on the same system is left to the host, as is any
+other SMMU (MMU-400, MMU-401, SMMUv1 or v2); the kernel warns about each.
+pKVM fails to initialise if an instance it takes does not support the
 AArch64 4KB stage-2 granule, coherent table walks, stream matching or
 the non-secure state, or supports extended stream IDs, if it has fewer
 than two context banks or more banks than its register range holds, if
@@ -124,9 +133,12 @@ owns that bank. A power-gated instance (below) is blocked at that
 access instead, every stream faulting, and its host driver fails to
 probe.
 
-An instance must keep its state while pKVM runs: the hypervisor does
-not program the top context bank again after a power loss it is not
-told about, such as a system suspend.
+An instance that loses its state while pKVM runs (a system suspend, a
+reset) is programmed again from the host's copies at the next host
+access to its global registers or the next change to the mirror,
+whichever comes first, or blocked if it cannot be. Until then it is in
+its reset state, which bypasses: like the Adreno SMMU below, keeping the
+state across a power loss the host can cause is left to firmware.
 
 The MMU-500 of the Qualcomm Adreno GPU is the exception to the power
 domain rule. It is in the GPU's power domain, and arm-smmu only
@@ -151,7 +163,10 @@ therefore use the GPU for DMA past the mirror, and one that powers it
 off while using it can hang the hypervisor's next invalidation.
 Keeping sCR0 out of the host's reach across a power collapse is left
 to firmware (an access control on the global register page, with the
-state saved and restored by EL3), as for the SMMUv3 above.
+state saved and restored by EL3), as for the SMMUv3 above. The restore
+cannot rely on the host asking for it, since a host that powers the GPU
+up can skip the call: EL3 has to restore on the power-up itself, and
+restore the shadow context bank (CBAR, TTBR0, SCTLR) with sCR0.
 
 The partially resident region (PRR) of the Adreno SMMU, in a global
 register page, is not available to the host. The hypervisor passes the

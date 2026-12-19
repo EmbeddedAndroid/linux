@@ -85,10 +85,12 @@ static int smmu_tlb_sync(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu);
+static bool smmu_intact(struct arm_smmu_pkvm_smmu *smmu);
+static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu);
 
 /*
  * The shadow changed: every instance drops what it cached of it, nested
- * entries too, which may be tagged with the VMID of the host's stage-1 bank.
+ * entries too. One that lost its state is programmed again instead.
  */
 static int smmu_tlb_inv_shadow(void)
 {
@@ -107,6 +109,9 @@ static int smmu_tlb_inv_shadow(void)
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 		if (smmu_tlb_sync(smmu))
 			ret = -ETIMEDOUT;
+		else if (!(smmu->armed && smmu_intact(smmu)) &&
+			 smmu_restore(smmu) == -EIO)
+			ret = -EIO;
 	}
 	hyp_spin_unlock(&smmu_lock);
 	return ret;
@@ -256,6 +261,8 @@ static void smmu_gr0_write(struct arm_smmu_pkvm_smmu *smmu, u32 off, u32 val)
 			return;
 		smmu->s2cr[n] = val;
 		val = smmu_host_s2cr(smmu, val);
+	} else if (off == ARM_SMMU_GR0_sACR) {
+		val = smmu_filter_sacr(readl_relaxed(smmu->gr0 + off), val);
 	} else if (!smmu_gr0_host_write(off)) {
 		return;
 	}
@@ -310,6 +317,7 @@ static void smmu_gr1_write(struct arm_smmu_pkvm_smmu *smmu, u32 off, u32 val)
 		smmu_bank_s2crs(smmu, n);
 }
 
+static bool smmu_access(struct arm_smmu_pkvm_smmu *smmu);
 static bool smmu_gated_access(struct arm_smmu_pkvm_smmu *smmu);
 static void smmu_gated_park(struct arm_smmu_pkvm_smmu *smmu);
 
@@ -341,8 +349,11 @@ static bool smmu_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 		hyp_spin_unlock(&smmu_lock);
 		return true;
 	}
-	/* Past GR1, or refused if power-gated: reads as 0 */
-	reach = off < 2 * PAGE_SIZE && (!gated || smmu_gated_access(smmu));
+	/* Past GR1, or refused: reads as 0 */
+	if (gated)
+		reach = off < 2 * PAGE_SIZE && smmu_gated_access(smmu);
+	else
+		reach = off < 2 * PAGE_SIZE && smmu_access(smmu);
 	if (esr & ESR_ELx_WNR) {
 		if (reach && off < PAGE_SIZE)
 			smmu_gr0_write(smmu, off, val);
@@ -401,6 +412,7 @@ static int smmu_probe_device(struct arm_smmu_pkvm_smmu *smmu, struct io_pgtable_
 			       FIELD_GET(ARM_SMMU_ID1_NUMCB, id1), &smmu->l);
 	if (ret)
 		return ret;
+	smmu->l.cb_s1 = min(FIELD_GET(ARM_SMMU_ID1_NUMS2CB, id1), smmu->l.cb_host);
 
 	/* What the bootloader programmed, which the host driver takes over */
 	for (g = 0; g < smmu->l.smr_host; g++) {
@@ -471,6 +483,20 @@ static void smmu_program_shadow(struct arm_smmu_pkvm_smmu *smmu)
 		       smmu->cb + ARM_SMMU_CB_SCTLR);
 }
 
+static bool smmu_shadow_ok(struct arm_smmu_pkvm_smmu *smmu)
+{
+	struct io_pgtable_cfg *cfg = &shadow_pgt->cfg;
+	struct smmu_shadow_regs r = {
+		.ttbr0	= readq_relaxed(smmu->cb + ARM_SMMU_CB_TTBR0),
+		.cbar	= readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(smmu->l.cb_shadow)),
+		.tcr	= readl_relaxed(smmu->cb + ARM_SMMU_CB_TCR),
+		.sctlr	= readl_relaxed(smmu->cb + ARM_SMMU_CB_SCTLR),
+	};
+
+	return smmu_shadow_intact(&smmu->l, &r, cfg->arm_lpae_s2_cfg.vttbr,
+				  arm_smmu_lpae_vtcr(cfg));
+}
+
 /*
  * Program the shadow bank, nest the host's entries on it from its copies
  * and invalidate what the SMMU cached.
@@ -480,11 +506,10 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	u32 g;
 	int ret;
 
+	/* The shadow and sCR0 alone can read back intact: trusted once done */
+	smmu->armed = false;
 	smmu_program_shadow(smmu);
-	if (!smmu_shadow_intact(&smmu->l,
-				readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(smmu->l.cb_shadow)),
-				readq_relaxed(smmu->cb + ARM_SMMU_CB_TTBR0),
-				shadow_pgt->cfg.arm_lpae_s2_cfg.vttbr))
+	if (!smmu_shadow_ok(smmu))
 		return -EBUSY;
 	/*
 	 * Unmatched streams fault and what the SMMU cached is gone before the
@@ -504,7 +529,9 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 		writel_relaxed(smmu->smr[g], smmu->gr0 + ARM_SMMU_GR0_SMR(g));
 	}
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
-	return smmu_tlb_sync(smmu);
+	ret = smmu_tlb_sync(smmu);
+	smmu->armed = !ret;
+	return ret;
 }
 
 /*
@@ -519,8 +546,8 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
  */
 static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 {
-	u32 g, nr = FIELD_GET(ARM_SMMU_ID0_NUMSMRG,
-			      readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID0));
+	u32 g, smr_any = 0, nr = FIELD_GET(ARM_SMMU_ID0_NUMSMRG,
+					   readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID0));
 	int sync;
 
 	smmu->armed = false;
@@ -530,14 +557,19 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_SMR(g));
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	sync = smmu_tlb_sync(smmu);
-	smmu->held = smmu_block_held(sync, nr,
-				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(0)),
+	for (g = 0; g < nr; g++)
+		smr_any |= readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+	smmu->held = smmu_block_held(sync, nr, smr_any,
 				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
 	return smmu->held;
 }
 
-/* Check the SMMU and program it from the host's copies */
-static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu)
+/*
+ * Check the SMMU and program it from the host's copies. The state the host
+ * takes over is read at the first arming that succeeds; @scr0 is sCR0 as
+ * the SMMU had it before the hypervisor's first write.
+ */
+static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
 {
 	bool first = !smmu->l.smr_host;
 	u32 id0, id1, id2, g;
@@ -555,38 +587,61 @@ static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu)
 	ret = smmu_layout_init(FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0), smmu->nr_cb, &l);
 	if (ret)
 		return ret;
+	l.cb_s1 = min(FIELD_GET(ARM_SMMU_ID1_NUMS2CB, id1), l.cb_host);
 
 	if (first) {
-		/* The state the host takes over */
-		smmu->l = l;
 		for (g = 0; g < l.smr_host; g++) {
 			smmu->smr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
 			smmu->s2cr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g));
 		}
 		for (g = 0; g < l.cb_host; g++)
 			smmu->cbar[g] = readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(g));
-		smmu->scr0 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0);
+		smmu->scr0 = scr0;
 		if (smmu_boot_uses_shadow(&l, smmu->smr, smmu->s2cr))
 			return -EBUSY;
-	} else if (l.smr_host != smmu->l.smr_host) {
+	} else if (l.smr_host != smmu->l.smr_host || l.cb_s1 != smmu->l.cb_s1) {
 		return -EINVAL;
 	}
 
+	/* Only the groups and stage-2 banks change, the rest is set at init */
+	smmu->l.smr_host = l.smr_host;
+	smmu->l.cb_s1 = l.cb_s1;
 	ret = smmu_take_device(smmu);
-	if (ret)
+	if (ret) {
+		if (first)
+			smmu->l.smr_host = 0;
 		return ret;
-	smmu->armed = true;
+	}
 	smmu->held = false;
 	return 0;
 }
 
-/* Whether the SMMU kept the shadow bank, which a power loss resets */
-static bool smmu_gated_intact(struct arm_smmu_pkvm_smmu *smmu)
+/*
+ * Whether the SMMU kept what the hypervisor programmed, which a reset or a
+ * power loss undoes.
+ */
+static bool smmu_intact(struct arm_smmu_pkvm_smmu *smmu)
 {
-	return smmu_shadow_intact(&smmu->l,
-				  readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(smmu->l.cb_shadow)),
-				  readq_relaxed(smmu->cb + ARM_SMMU_CB_TTBR0),
-				  shadow_pgt->cfg.arm_lpae_s2_cfg.vttbr);
+	return smmu_scr0_intact(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0)) &&
+	       smmu_shadow_ok(smmu);
+}
+
+/*
+ * An always-on instance that lost its state (a system suspend, a reset) is
+ * programmed again from the host's copies, or blocked if it cannot be.
+ * -EIO if the block did not take either.
+ */
+static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu)
+{
+	if (!smmu_take_device(smmu))
+		return 0;
+	return smmu_block(smmu) ? -EBUSY : -EIO;
+}
+
+/* Before a host access to an always-on instance: whether it may go on */
+static bool smmu_access(struct arm_smmu_pkvm_smmu *smmu)
+{
+	return (smmu->armed && smmu_intact(smmu)) || !smmu_restore(smmu);
 }
 
 /*
@@ -597,14 +652,17 @@ static bool smmu_gated_intact(struct arm_smmu_pkvm_smmu *smmu)
  */
 static bool smmu_gated_access(struct arm_smmu_pkvm_smmu *smmu)
 {
+	u32 scr0;
+
 	if (smmu_gated_ready(smmu->in_use, smmu->armed,
-			     smmu->armed && smmu_gated_intact(smmu)))
+			     smmu->armed && smmu_intact(smmu)))
 		return true;
 	smmu->in_use = true;
 	smmu->armed = false;
+	scr0 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	writel_relaxed(ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG,
 		       smmu->gr0 + ARM_SMMU_GR0_sCR0);
-	if (smmu_arm(smmu))
+	if (smmu_arm(smmu, scr0))
 		smmu_block(smmu);
 	return smmu->armed;
 }
@@ -632,7 +690,7 @@ static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu)
 		return 0;
 	case SMMU_FLUSH_INVAL:
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
-		if (!smmu_tlb_sync(smmu) && smmu_gated_intact(smmu))
+		if (!smmu_tlb_sync(smmu) && smmu_intact(smmu))
 			return 0;
 		/* Lost its state behind the hypervisor's back */
 		fallthrough;
@@ -643,8 +701,9 @@ static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
- * The command processor of the GPU can write the context bank that the
- * aperture opens onto, which must not be the shadow bank.
+ * Qualcomm firmware must not access an SMMU's registers for the host. The
+ * command processor of the GPU can write the context bank that the aperture
+ * opens onto, which must not be the shadow bank.
  */
 static bool smmu_host_smc_handler(struct user_pt_regs *regs, u64 func_id)
 {
@@ -653,8 +712,10 @@ static bool smmu_host_smc_handler(struct user_pt_regs *regs, u64 func_id)
 	if (!smmus_ready)
 		return false;
 	for_each_smmu(smmu) {
-		if (smmu_power_gated(smmu) &&
-		    !smmu_scm_allowed(&smmu->l, func_id, regs->regs)) {
+		if ((smmu->qcom_scm &&
+		     !smmu_scm_io_allowed(func_id, regs->regs, smmu->base, smmu->size)) ||
+		    (smmu_power_gated(smmu) &&
+		     !smmu_scm_allowed(&smmu->l, func_id, regs->regs))) {
 			regs->regs[0] = SMMU_SCM_EINVAL_ARG;
 			return true;
 		}
@@ -692,11 +753,12 @@ static int smmu_init(void)
 {
 	size_t size = PAGE_ALIGN(sizeof(*kvm_hyp_arm_smmu_pkvm_smmus) *
 				 kvm_hyp_arm_smmu_pkvm_count);
+	/* The mirror maps host physical addresses only */
 	struct io_pgtable_cfg cfg = {
 		.tlb		= &smmu_tlb_ops,
 		.pgsize_bitmap	= SZ_4K | SZ_2M | SZ_1G,
-		.ias		= 48,
-		.oas		= 48,
+		.ias		= min(48U, host_mmu.pgt.ia_bits),
+		.oas		= min(48U, host_mmu.pgt.ia_bits),
 		.coherent_walk	= true,
 		.quirks		= IO_PGTABLE_QUIRK_NO_WARN,
 	};
@@ -704,7 +766,9 @@ static int smmu_init(void)
 	struct io_pgtable_ops *ops;
 	int ret;
 
-	if (!PAGE_ALIGNED(kvm_hyp_arm_smmu_pkvm_smmus))
+	if (!kvm_hyp_arm_smmu_pkvm_count ||
+	    kvm_hyp_arm_smmu_pkvm_count > ARM_SMMU_PKVM_MAX_SMMUS ||
+	    !PAGE_ALIGNED(kvm_hyp_arm_smmu_pkvm_smmus))
 		return -EINVAL;
 	poll_ticks = (u64)read_sysreg(cntfrq_el0) * SMMU_POLL_TIMEOUT_US / USEC_PER_SEC;
 	if (!poll_ticks)
