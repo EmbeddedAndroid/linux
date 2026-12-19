@@ -197,6 +197,7 @@ int iris_fw_load(struct iris_core *core)
 	}
 
 	ret = qcom_pas_prepare_and_auth_reset(core->pas_ctx);
+	qcom_pas_metadata_release(core->pas_ctx);
 	if (ret)  {
 		dev_err(core->dev, "auth and reset failed: %d\n", ret);
 		goto err_unmap;
