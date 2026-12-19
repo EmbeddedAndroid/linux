@@ -47,69 +47,6 @@ bool arm_smmu_pkvm_owns(phys_addr_t base)
 	return is_pkvm_initialized() && arm_smmu_pkvm_given(base);
 }
 
-/*
- * The Adreno SMMU is in the GPU's power domain. The hypervisor takes it
- * where it knows the GPU clock controller registers that power, reset and
- * clock it.
- */
-static const struct {
-	const char	*compatible;	/* of the GPU clock controller */
-	u32		clk;		/* its index of the SMMU clock vote */
-	u32		gdsc;		/* and of the CX GDSC */
-	u32		vote;		/* GPU_CC_HLOS1_VOTE_GPU_SMMU_CLK */
-	u32		vote_bit;
-	u32		gdscr;		/* GPU_CC_CX_GDSC */
-	u32		gds_hw_ctrl;
-	u32		bcr;		/* GPU_CC_CX_BCR */
-} arm_smmu_pkvm_gpucc[] = {
-	{ "qcom,eliza-gpucc", 12, 0, 0x7000, 0, 0x9110, 0x9124, 0x910c },
-};
-
-static int __init arm_smmu_pkvm_gpucc_regs(struct device_node *np,
-					   struct arm_smmu_pkvm_power *p)
-{
-	struct of_phandle_args clk, pd;
-	struct resource res;
-	unsigned int i;
-	int ret = -ENODEV;
-
-	/* The hypervisor only votes for the SMMU clock, of the CX GDSC */
-	if (of_count_phandle_with_args(np, "clocks", "#clock-cells") != 1 ||
-	    of_property_match_string(np, "clock-names", "hlos") ||
-	    of_count_phandle_with_args(np, "power-domains", "#power-domain-cells") != 1)
-		return -ENODEV;
-	if (of_parse_phandle_with_args(np, "clocks", "#clock-cells", 0, &clk))
-		return -ENODEV;
-	if (of_parse_phandle_with_args(np, "power-domains", "#power-domain-cells", 0, &pd)) {
-		of_node_put(clk.np);
-		return -ENODEV;
-	}
-	for (i = 0; i < ARRAY_SIZE(arm_smmu_pkvm_gpucc); i++) {
-		typeof(arm_smmu_pkvm_gpucc[0]) *r = &arm_smmu_pkvm_gpucc[i];
-
-		if (!of_device_is_compatible(clk.np, r->compatible))
-			continue;
-		if (pd.np != clk.np || clk.args_count != 1 || clk.args[0] != r->clk ||
-		    pd.args_count != 1 || pd.args[0] != r->gdsc)
-			break;
-		ret = of_address_to_resource(clk.np, 0, &res);
-		if (!ret && max3(r->vote, r->gds_hw_ctrl, max(r->gdscr, r->bcr)) + 4 >
-			    resource_size(&res))
-			ret = -EINVAL;
-		if (!ret && p) {
-			p->vote = res.start + r->vote;
-			p->vote_bit = r->vote_bit;
-			p->gdscr = res.start + r->gdscr;
-			p->gds_hw_ctrl = res.start + r->gds_hw_ctrl;
-			p->bcr = res.start + r->bcr;
-		}
-		break;
-	}
-	of_node_put(pd.np);
-	of_node_put(clk.np);
-	return ret;
-}
-
 /* The bindings give the Adreno SMMU one context interrupt per bank */
 static int __init arm_smmu_pkvm_nr_cb(struct device_node *np)
 {
@@ -125,16 +62,15 @@ static int __init arm_smmu_pkvm_nr_cb(struct device_node *np)
 /*
  * The hypervisor reads an SMMU when KVM initialises, so it cannot take one
  * in a power domain or with clocks that the kernel may have turned off by
- * then, but for the Adreno SMMU, which it programs whenever the host powers
- * it up. It does not clean its page tables either.
+ * then, but for the Adreno SMMU, which it programs at the first host access
+ * once the host powered it up. It does not clean its page tables either.
  */
 static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 {
 	if (!of_dma_is_coherent(np))
 		return false;
 	if (of_device_is_compatible(np, "qcom,adreno-smmu"))
-		return !arm_smmu_pkvm_gpucc_regs(np, NULL) &&
-		       arm_smmu_pkvm_nr_cb(np) > 0;
+		return arm_smmu_pkvm_nr_cb(np) > 0;
 	return !of_property_present(np, "power-domains") &&
 	       !of_property_present(np, "clocks");
 }
@@ -157,7 +93,7 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 	if (ret < 0)
 		return ret;
 	smmu->nr_cb = ret;
-	return arm_smmu_pkvm_gpucc_regs(np, &smmu->power);
+	return 0;
 }
 
 /*

@@ -108,46 +108,55 @@ defers its probe of an instance until pKVM is initialised.
 
 Every MMU-500 is left to the host, and DMA is not isolated, if one of
 them is not coherent, is in a power domain or has clocks (which cannot
-be read when pKVM initialises), if there is an NVIDIA MMU-500
-(nvidia,smmu-500) or more than eight, if their register ranges are
-misaligned or overlap, or if the description of the Adreno SMMU (below:
-its power controls and number of context banks) is not one the driver
-supports. pKVM fails to initialise if an instance it takes does not
-support the AArch64 4KB stage-2 granule, coherent table walks, stream
-matching or the non-secure state, or uses extended stream IDs, if it has
-fewer than two context banks or more banks than its register range
-holds, if firmware left a stream on the top context bank, or if the
-secure world owns that bank. A power-gated instance (below) is blocked
-instead, every stream faulting, until it next leaves reset.
+be read when pKVM initialises), if there is an NVIDIA (nvidia,smmu-500)
+or Marvell AP806 (marvell,ap806-smmu-500) MMU-500 or more than eight,
+if their register ranges are misaligned or overlap, if the description
+of the Adreno SMMU (below) is not one the driver supports, or if
+"kvm-arm.iommu_pgt_mem" is too small for a mirror of the host stage-2.
+The hypervisor takes one IOMMU driver, so once the MMU-500 driver is
+registered, an SMMUv3 on the same system is left to the host. pKVM
+fails to initialise if an instance it takes does not support the
+AArch64 4KB stage-2 granule, coherent table walks, stream matching or
+the non-secure state, or supports extended stream IDs, if it has fewer
+than two context banks or more banks than its register range holds, if
+firmware left a stream on the top context bank, or if the secure world
+owns that bank. A power-gated instance (below) is blocked instead,
+every stream faulting.
 
 An instance must keep its state while pKVM runs: the hypervisor does
 not program the top context bank again after a power loss it is not
 told about, such as a system suspend.
 
 The MMU-500 of the Qualcomm Adreno GPU is the exception to the power
-domain rule where the driver knows the GPU clock controller (Eliza), and
-the SMMU has no clock but the GPU_CC_HLOS1_VOTE_GPU_SMMU_CLK vote. The
-hypervisor also takes the GPU clock controller registers that power,
-reset and clock it. When the host powers the GPU up or lifts its reset,
-the hypervisor makes every stream fault and programs the SMMU, holding
-the GPU in reset if it cannot. If the domain is not on 2 ms after the
-power-up, the GPU is held in reset too, and while the host still asks
-for the domain on and holds no reset of its own, its next read of the
-power status or the reset retries the power-up. When the host powers it
-off, the hypervisor holds it in reset until the host powers it up again.
-The host reads its own block reset, not the hypervisor's. A change to
-the mirror made while the GPU is off is invalidated then. Between the
-power-up or the end of the reset and that first write, the SMMU is in
-its reset state, which bypasses. The other registers in those pages are
-not filtered: a clock or reset of the SMMU changed through them is not
-covered, and a power-up or reset by another voter that the hypervisor
-does not see is only noticed at the next change to the mirror or host
-access to the global registers, or at a host read of the power status or
-the reset while the hypervisor holds the reset. The partially resident
-region (PRR) of the Adreno SMMU, in a global register page, is not
-available to the host, and the hypervisor passes the firmware call that
-opens the GPU command processor's aperture onto a context bank only for
-a host bank, with the arguments qcom_scm_set_gpu_smmu_aperture uses.
+domain rule. It is in the GPU's power domain, and arm-smmu only
+accesses its registers with it powered and clocked, so the hypervisor
+programs it at the first host access to its global registers after it
+was disabled (sCR0.CLIENTPD), or after it lost its state, writing sCR0
+first so that unmatched streams fault. The number of context banks comes
+from the device tree, one context interrupt per bank, and must match
+ID1. arm-smmu disables the SMMU before its runtime suspend: every
+stream then faults, and the hypervisor does not touch it until the
+next host access, at which a change to the mirror made meanwhile is
+invalidated. While the host uses it, a change to the mirror is
+invalidated at once; if that fails, the SMMU is blocked until the next
+host access. A block that does not take (an SMMU that does not answer)
+is tried again at the next change, which fails if it still does not,
+stopping the hypervisor.
+
+The hypervisor does not see the GPU's power or reset: from a power-up
+or a reset to the next host access, the SMMU is in its reset state,
+which bypasses. A host that powers it up without accessing it can
+therefore use the GPU for DMA past the mirror, and one that powers it
+off while using it can hang the hypervisor's next invalidation.
+Keeping sCR0 out of the host's reach across a power collapse is left
+to firmware (an access control on the global register page, with the
+state saved and restored by EL3), as for the SMMUv3 above.
+
+The partially resident region (PRR) of the Adreno SMMU, in a global
+register page, is not available to the host. The hypervisor passes the
+firmware call that opens the GPU command processor's aperture onto a
+context bank only with the arguments qcom_scm_set_gpu_smmu_aperture
+passes, and a bank argument that names a host bank.
 
 Proxying of Trustzone services
 ------------------------------
