@@ -14,10 +14,6 @@
 	status = "disabled";
 };
 
-&iris {
-	status = "disabled";
-};
-
 &remoteproc_adsp {
 	iommus = <&apps_smmu 0x3000 0x0>;
 };
