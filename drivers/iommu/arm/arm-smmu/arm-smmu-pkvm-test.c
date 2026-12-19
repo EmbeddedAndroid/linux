@@ -355,6 +355,110 @@ static void arm_smmu_pkvm_test_instances(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 2, SZ_4K), -EINVAL);
 }
 
+static void arm_smmu_pkvm_test_gated_instance(struct kunit *test)
+{
+	struct arm_smmu_pkvm_smmu *s;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	/* The Eliza Adreno SMMU */
+	s->base = 0x3da0000;
+	s->size = SZ_256K;
+	KUNIT_EXPECT_FALSE(test, smmu_power_gated(s));
+	s->nr_cb = 25;
+	KUNIT_EXPECT_TRUE(test, smmu_power_gated(s));
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+
+	/* Its banks must fit the upper half of its space */
+	s->nr_cb = 33;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->nr_cb = 1;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->nr_cb = 25;
+	/* Halves of whole pages */
+	s->size = 5 * SZ_64K + SZ_4K;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->size = SZ_256K;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+}
+
+static void arm_smmu_pkvm_test_gated_access(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, smmu_gated_ready(true, true, true));
+	/* The first host access since the host disabled it arms it */
+	KUNIT_EXPECT_FALSE(test, smmu_gated_ready(false, false, false));
+	/* Powered off and up behind the hypervisor's back: armed again */
+	KUNIT_EXPECT_FALSE(test, smmu_gated_ready(true, true, false));
+	/* Not armed before: tried again, as it may have been reset since */
+	KUNIT_EXPECT_FALSE(test, smmu_gated_ready(true, false, false));
+}
+
+static void arm_smmu_pkvm_test_gated_boot(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, smmu_gated_boot_act(false, false), SMMU_BOOT_READ);
+	/* After a failed take too: the SMMU now holds the hypervisor's writes */
+	KUNIT_EXPECT_EQ(test, smmu_gated_boot_act(true, false), SMMU_BOOT_KEEP);
+	/* A retry would read the block, which leaves no stream on the shadow */
+	KUNIT_EXPECT_EQ(test, smmu_gated_boot_act(true, true), SMMU_BOOT_REFUSE);
+}
+
+static void arm_smmu_pkvm_test_gated_flush(struct kunit *test)
+{
+	/* Parked: left alone, invalidated when next armed */
+	KUNIT_EXPECT_EQ(test, smmu_gated_flush_act(false, false, true), SMMU_FLUSH_NONE);
+	KUNIT_EXPECT_EQ(test, smmu_gated_flush_act(false, false, false), SMMU_FLUSH_NONE);
+	KUNIT_EXPECT_EQ(test, smmu_gated_flush_act(true, true, false), SMMU_FLUSH_INVAL);
+	/* Blocked: nothing translates while the block holds */
+	KUNIT_EXPECT_EQ(test, smmu_gated_flush_act(true, false, true), SMMU_FLUSH_NONE);
+	/* A block that did not take is tried again, and fails the change */
+	KUNIT_EXPECT_EQ(test, smmu_gated_flush_act(true, false, false), SMMU_FLUSH_BLOCK);
+}
+
+static void arm_smmu_pkvm_test_block_held(struct kunit *test)
+{
+	u32 blocks = ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG;
+
+	KUNIT_EXPECT_TRUE(test, smmu_block_held(0, 25, 0, blocks));
+	/* An SMMU that does not answer */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, 0));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(-ETIMEDOUT, 25, 0, blocks));
+	/* No stream match registers to block with */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, blocks));
+	/* A group still matches */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, ARM_SMMU_SMR_VALID, blocks));
+	/* Reset: translation off, or unmatched streams bypass */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, blocks | ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_SMCFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_USFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ~0U));
+}
+
+static void arm_smmu_pkvm_test_gated_park(struct kunit *test)
+{
+	/* arm_smmu_device_shutdown() and the host's runtime suspend */
+	KUNIT_EXPECT_TRUE(test, smmu_gated_parks(ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_TRUE(test, smmu_gated_parks(ARM_SMMU_sCR0_CLIENTPD |
+						 ARM_SMMU_sCR0_USFCFG));
+	/* arm_smmu_device_reset() */
+	KUNIT_EXPECT_FALSE(test, smmu_gated_parks(ARM_SMMU_sCR0_GFRE | ARM_SMMU_sCR0_GFIE |
+						  ARM_SMMU_sCR0_GCFGFRE |
+						  ARM_SMMU_sCR0_GCFGFIE |
+						  ARM_SMMU_sCR0_USFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_parks(0));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_parks((u32)~ARM_SMMU_sCR0_CLIENTPD));
+}
+
+static void arm_smmu_pkvm_test_gated_id(struct kunit *test)
+{
+	u32 id1 = FIELD_PREP(ARM_SMMU_ID1_NUMPAGENDXB, 4) | FIELD_PREP(ARM_SMMU_ID1_NUMCB, 25);
+
+	/* 32 global pages and 25 banks in a 256 KiB space */
+	KUNIT_EXPECT_TRUE(test, smmu_gated_id_ok(id1, SZ_256K, 25, SZ_4K));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_id_ok(id1, SZ_256K, 24, SZ_4K));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_id_ok(id1, SZ_512K, 25, SZ_4K));
+}
+
 static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_layout),
 	KUNIT_CASE(arm_smmu_pkvm_test_boot_shadow),
@@ -368,6 +472,13 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_id),
 	KUNIT_CASE(arm_smmu_pkvm_test_id_ok),
 	KUNIT_CASE(arm_smmu_pkvm_test_instances),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_instance),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_access),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_boot),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_flush),
+	KUNIT_CASE(arm_smmu_pkvm_test_block_held),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_park),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_id),
 	{}
 };
 

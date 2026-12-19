@@ -393,9 +393,11 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	priv->set_prr_bit = NULL;
 	priv->set_prr_addr = NULL;
 
+	/* The PRR registers are in a global page the hypervisor may own */
 	if (of_device_is_compatible(np, "qcom,smmu-500") &&
 	    !of_device_is_compatible(np, "qcom,sm8250-smmu-500") &&
-	    of_device_is_compatible(np, "qcom,adreno-smmu")) {
+	    of_device_is_compatible(np, "qcom,adreno-smmu") &&
+	    !arm_smmu_pkvm_owns(smmu->ioaddr)) {
 		priv->set_prr_bit = qcom_adreno_smmu_set_prr_bit;
 		priv->set_prr_addr = qcom_adreno_smmu_set_prr_addr;
 	}
