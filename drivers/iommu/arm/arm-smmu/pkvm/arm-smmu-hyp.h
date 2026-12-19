@@ -84,10 +84,10 @@ struct arm_smmu_pkvm_smmu {
 	u32			smr[SMMU_MAX_ENTRIES];
 	u32			scr0;		/* as the host wrote it */
 	bool			armed;		/* fully programmed, and so far intact */
+	bool			held;		/* blocked, which the SMMU took */
 
 	/* Power-gated instances */
 	bool			in_use;		/* accessed since the host disabled it */
-	bool			held;		/* blocked, which the SMMU took */
 	bool			snapped;	/* boot state read */
 	bool			refused;	/* firmware left a stream on the shadow bank */
 };
@@ -147,12 +147,23 @@ static inline bool smmu_secure_kept(u32 smr, u32 s2cr, u32 cbar,
 }
 
 /*
+ * Whether a stream could match both SMR values: they are equal where
+ * neither masks a bit.
+ */
+static inline bool smmu_smr_overlap(u32 a, u32 b)
+{
+	u32 mask = FIELD_GET(ARM_SMMU_SMR_MASK, (a | b) & SMMU_SMR_STREAM);
+
+	return !((a ^ b) & SMMU_SMR_ID & ~mask);
+}
+
+/*
  * The layout for the secure world's streams @sec, from the groups, S2CRs
  * and CBARs firmware left: each stream is matched by exactly one valid
  * group, which translates through a stage-2 bank, and together they hold
  * exactly the top groups and the top banks. The shadow bank is the bank
- * below them, with the highest VMID none of them uses. -EBUSY if firmware
- * left them otherwise.
+ * below them, with the highest VMID none of them uses. -EINVAL if two of
+ * them could match the same stream, -EBUSY if firmware left them otherwise.
  */
 static inline int smmu_layout_secure(struct smmu_layout *l, u32 nr_smr, u32 nr_cb,
 				     const u32 *sec, u32 nr_sec, const u32 *smr,
@@ -172,7 +183,7 @@ static inline int smmu_layout_secure(struct smmu_layout *l, u32 nr_smr, u32 nr_c
 		u32 found = nr_smr;
 
 		for (j = 0; j < i; j++)
-			if (sec[j] == sec[i])
+			if (smmu_smr_overlap(sec[j], sec[i]))
 				return -EINVAL;
 		for (g = 0; g < nr_smr; g++) {
 			if (smmu_smr_norm(smr[g]) != (ARM_SMMU_SMR_VALID | smmu_smr_norm(sec[i])))
@@ -235,6 +246,7 @@ static inline bool smmu_boot_uses_shadow(const struct smmu_layout *l,
 struct smmu_shadow_regs {
 	u64	ttbr0;
 	u32	cbar;
+	u32	cba2r;
 	u32	tcr;
 	u32	sctlr;
 };
@@ -251,7 +263,8 @@ static inline bool smmu_shadow_intact(const struct smmu_layout *l,
 {
 	return FIELD_GET(ARM_SMMU_CBAR_TYPE, r->cbar) == CBAR_TYPE_S2_TRANS &&
 	       FIELD_GET(ARM_SMMU_CBAR_VMID, r->cbar) == l->vmid_shadow &&
-	       r->ttbr0 == vttbr && !((r->tcr ^ vtcr) & ~ARM_SMMU_VTCR_RES1) &&
+	       (r->cba2r & ARM_SMMU_CBA2R_VA64) && r->ttbr0 == vttbr &&
+	       !((r->tcr ^ vtcr) & ~ARM_SMMU_VTCR_RES1) &&
 	       (r->sctlr & ARM_SMMU_SCTLR_M);
 }
 
@@ -323,17 +336,6 @@ static inline u32 smmu_filter_cbar(const struct smmu_layout *l, u32 val)
 	       FIELD_PREP(ARM_SMMU_CBAR_TYPE, type) |
 	       FIELD_PREP(ARM_SMMU_CBAR_S2CBNDX, s2cb) |
 	       FIELD_PREP(ARM_SMMU_CBAR_VMID, l->vmid_shadow);
-}
-
-/*
- * Whether a stream could match both SMR values: they are equal where
- * neither masks a bit.
- */
-static inline bool smmu_smr_overlap(u32 a, u32 b)
-{
-	u32 mask = FIELD_GET(ARM_SMMU_SMR_MASK, (a | b) & SMMU_SMR_STREAM);
-
-	return !((a ^ b) & SMMU_SMR_ID & ~mask);
 }
 
 /*

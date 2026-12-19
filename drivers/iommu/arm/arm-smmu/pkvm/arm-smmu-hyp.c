@@ -83,9 +83,14 @@ static u64 poll_ticks;
 
 static int smmu_tlb_sync(struct arm_smmu_pkvm_smmu *smmu)
 {
+	int ret;
+
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_sTLBGSYNC);
-	return smmu_poll(!(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sTLBGSTATUS) &
-			   ARM_SMMU_sTLBGSTATUS_GSACTIVE));
+	ret = smmu_poll(!(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sTLBGSTATUS) &
+			  ARM_SMMU_sTLBGSTATUS_GSACTIVE));
+	/* No load from a page the sync fenced off goes before its end */
+	rmb();
+	return ret;
 }
 
 static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu);
@@ -94,7 +99,8 @@ static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu);
 
 /*
  * The shadow changed: every instance drops what it cached of it, nested
- * entries too. One that lost its state is programmed again instead.
+ * entries too. One that lost its state is programmed again instead, and
+ * one held blocked is left for its next take.
  */
 static int smmu_tlb_inv_shadow(void)
 {
@@ -110,6 +116,10 @@ static int smmu_tlb_inv_shadow(void)
 				ret = -EIO;
 			continue;
 		}
+		/* A block that holds matches no host stream */
+		if (!smmu->armed && smmu->held &&
+		    smmu_scr0_intact(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0)))
+			continue;
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 		if (smmu_tlb_sync(smmu))
 			ret = -ETIMEDOUT;
@@ -149,9 +159,8 @@ static size_t smmu_pgsize_idmap(size_t size, u64 paddr, size_t pgsize_bitmap)
 
 /*
  * Memory is mapped with pages so that an ownership change never splits a
- * block; MMIO with the largest blocks that fit, as it never changes owner.
- * A page inside such a block cannot be unmapped alone: that fails, and the
- * block stays mapped.
+ * block; MMIO with the largest blocks that fit, as pKVM takes none from
+ * the host after initialisation (io-pgtable-arm cannot split a block).
  */
 static int smmu_idmap(phys_addr_t start, phys_addr_t end, int prot, bool *inval)
 {
@@ -171,8 +180,6 @@ static int smmu_idmap(phys_addr_t start, phys_addr_t end, int prot, bool *inval)
 			iommu_iotlb_gather_init(&gather);
 			done = pgt->ops.unmap_pages(&pgt->ops, start, pgsize,
 						    size / pgsize, &gather);
-			if (!done && pgt->ops.iova_to_phys(&pgt->ops, start))
-				return -EINVAL;
 			if (done)
 				*inval = true;
 			else
@@ -487,7 +494,7 @@ static void smmu_shadow_cpre_off(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
- * The shadow bank. A fault aborts the transaction without being reported
+ * The shadow bank. A fault aborts the transaction without an interrupt
  * and, with every host bank nested here, must not stall the other
  * masters' transactions either (HUPCF).
  */
@@ -518,6 +525,7 @@ static bool smmu_shadow_ok(struct arm_smmu_pkvm_smmu *smmu)
 	struct smmu_shadow_regs r = {
 		.ttbr0	= readq_relaxed(smmu->cb + ARM_SMMU_CB_TTBR0),
 		.cbar	= readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(smmu->l.cb_shadow)),
+		.cba2r	= readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBA2R(smmu->l.cb_shadow)),
 		.tcr	= readl_relaxed(smmu->cb + ARM_SMMU_CB_TCR),
 		.sctlr	= readl_relaxed(smmu->cb + ARM_SMMU_CB_SCTLR),
 	};
@@ -529,21 +537,26 @@ static bool smmu_shadow_ok(struct arm_smmu_pkvm_smmu *smmu)
 /*
  * A group of the secure world that no longer holds what firmware left, as
  * after a reset, could match any stream: it is made invalid, and its
- * stream faults.
+ * stream faults. Returns whether every such group reads back invalid.
  */
-static void smmu_fence_secure(struct arm_smmu_pkvm_smmu *smmu)
+static bool smmu_fence_secure(struct arm_smmu_pkvm_smmu *smmu)
 {
+	bool fenced = true;
 	u32 g, cb;
 
 	for (g = smmu->l.smr_host; g < smmu->l.smr_host + smmu->nr_secure; g++) {
 		cb = FIELD_GET(ARM_SMMU_S2CR_CBNDX, smmu->s2cr[g]);
-		if (!smmu_secure_kept(smmu->smr[g], smmu->s2cr[g], smmu->cbar[cb],
-				      readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g)),
-				      readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g)),
-				      readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(cb)),
-				      readl_relaxed(smmu_secure_bank(smmu, g) + ARM_SMMU_CB_SCTLR)))
-			writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+		if (smmu_secure_kept(smmu->smr[g], smmu->s2cr[g], smmu->cbar[cb],
+				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g)),
+				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g)),
+				     readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(cb)),
+				     readl_relaxed(smmu_secure_bank(smmu, g) + ARM_SMMU_CB_SCTLR)))
+			continue;
+		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+		if (readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g)) & ARM_SMMU_SMR_VALID)
+			fenced = false;
 	}
+	return fenced;
 }
 
 /*
@@ -566,7 +579,8 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	 * Unmatched streams fault and what the SMMU cached is gone before the
 	 * entries are rewritten.
 	 */
-	smmu_fence_secure(smmu);
+	if (!smmu_fence_secure(smmu))
+		return -EIO;
 	smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, smmu->scr0);
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	ret = smmu_tlb_sync(smmu);
@@ -584,6 +598,8 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	ret = smmu_tlb_sync(smmu);
 	smmu->armed = !ret;
+	if (!ret)
+		smmu->held = false;
 	return ret;
 }
 
@@ -601,11 +617,12 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 {
 	u32 g, smr_any = 0, nr = FIELD_GET(ARM_SMMU_ID0_NUMSMRG,
 					   readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID0));
+	bool fenced;
 	int sync;
 
 	smmu->armed = false;
 	nr -= min(nr, smmu->nr_secure);
-	smmu_fence_secure(smmu);
+	fenced = smmu_fence_secure(smmu);
 	writel_relaxed(ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG,
 		       smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	for (g = 0; g < nr; g++)
@@ -614,8 +631,8 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 	sync = smmu_tlb_sync(smmu);
 	for (g = 0; g < nr; g++)
 		smr_any |= readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
-	smmu->held = smmu_block_held(sync, nr, smr_any,
-				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
+	smmu->held = fenced && smmu_block_held(sync, nr, smr_any,
+					       readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
 	return smmu->held;
 }
 
@@ -668,11 +685,7 @@ static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
 		break;
 	}
 
-	ret = smmu_take_device(smmu);
-	if (ret)
-		return ret;
-	smmu->held = false;
-	return 0;
+	return smmu_take_device(smmu);
 }
 
 /*

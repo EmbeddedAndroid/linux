@@ -56,21 +56,23 @@ static int __init arm_smmu_pkvm_nr_cb(struct device_node *np)
 	if (of_property_read_u32(np, "#global-interrupts", &nr_global))
 		return -EINVAL;
 	nr_irq = of_irq_count(np);
-	return nr_irq > (int)nr_global ? nr_irq - nr_global : -EINVAL;
+	return nr_irq > 0 && (u32)nr_irq > nr_global ? nr_irq - nr_global : -EINVAL;
 }
 
 /*
  * The hypervisor reads an SMMU when KVM initialises, so it cannot take one
  * in a power domain or with clocks that the kernel may have turned off by
  * then, but for the Adreno SMMU, which it programs at the first host access
- * once the host powered it up. It does not clean its page tables either.
+ * once the host powered it up and blocks when runtime PM suspends it. It
+ * does not clean its page tables either.
  */
 static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 {
 	if (!of_dma_is_coherent(np))
 		return false;
 	if (of_device_is_compatible(np, "qcom,adreno-smmu"))
-		return of_property_present(np, "power-domains") &&
+		return IS_ENABLED(CONFIG_PM) &&
+		       of_property_present(np, "power-domains") &&
 		       arm_smmu_pkvm_nr_cb(np) > 0;
 	return !of_property_present(np, "power-domains") &&
 	       !of_property_present(np, "clocks");
@@ -79,24 +81,33 @@ static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 /*
  * The streams of the secure world on @np: those of the masters marked
  * "iommu-protected", disabled ones included, as arm_smmu_of_xlate() reads
- * them.
+ * them. A marked master of another IOMMU is not this driver's concern.
  */
 static int __init arm_smmu_pkvm_add_secure(struct device_node *np,
 					   struct arm_smmu_pkvm_smmu *smmu)
 {
 	struct of_phandle_args args;
 	struct device_node *m;
+	int i, nr, ours;
 	u32 smm;
 
+	if (of_property_read_u32(np, "stream-match-mask", &smm))
+		smm = 0;
 	for_each_node_with_property(m, "iommu-protected") {
-		if (of_count_phandle_with_args(m, "iommus", "#iommu-cells") != 1 ||
-		    of_parse_phandle_with_args(m, "iommus", "#iommu-cells", 0, &args))
-			goto bad;
-		of_node_put(args.np);
-		if (args.np != np)
+		nr = of_count_phandle_with_args(m, "iommus", "#iommu-cells");
+		for (i = 0, ours = -1; i < nr; i++) {
+			if (of_parse_phandle_with_args(m, "iommus", "#iommu-cells", i, &args))
+				goto bad;
+			if (args.np == np)
+				ours = i;
+			of_node_put(args.np);
+			if (ours == i)
+				break;
+		}
+		if (ours < 0)
 			continue;
-		if (of_property_read_u32(np, "stream-match-mask", &smm))
-			smm = 0;
+		if (nr != 1)
+			goto bad;
 		if (smmu->nr_secure == ARM_SMMU_PKVM_MAX_SECURE ||
 		    smmu_secure_stream(args.args, args.args_count, smm,
 				       &smmu->secure[smmu->nr_secure]))
