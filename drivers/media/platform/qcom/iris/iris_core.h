@@ -6,6 +6,7 @@
 #ifndef __IRIS_CORE_H__
 #define __IRIS_CORE_H__
 
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/types.h>
 #include <linux/pm_domain.h>
 #include <media/v4l2-device.h>
@@ -57,6 +58,7 @@ struct qcom_ubwc_cfg_data;
  * @iris_firmware_data: a pointer to the firmware (or HFI) specific data
  * @iris_firmware_desc: a pointer to the firmware-specific descriptive data
  * @ubwc_cfg: UBWC configuration for the platform
+ * @pas_ctx: PAS context of the firmware loaded in the reserved memory
  * @state: current state of core
  * @iface_q_table_daddr: device address for interface queue table memory
  * @sfr_daddr: device address for SFR (Sub System Failure Reason) register memory
@@ -102,6 +104,7 @@ struct iris_core {
 	const struct iris_firmware_data		*iris_firmware_data;
 	const struct iris_firmware_desc		*iris_firmware_desc;
 	const struct qcom_ubwc_cfg_data		*ubwc_cfg;
+	struct qcom_pas_context			pas_ctx;
 	enum iris_core_state			state;
 	dma_addr_t				iface_q_table_daddr;
 	dma_addr_t				sfr_daddr;
