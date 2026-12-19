@@ -46,6 +46,12 @@
 #define CSIPHY_SETTLE_CNT_LOWER_BYTE			2
 #define CSIPHY_SKEW_CAL					7
 
+/*
+ * D-PHY receivers need deskew calibration above 1.5 Gbps per lane. The
+ * link frequency is the DDR clock, half the per lane bit rate.
+ */
+#define CSIPHY_SKEW_CAL_MIN_LINK_FREQ			750000000LL
+
 /* 4nm 2PH v 2.1.2 2p5Gbps 4 lane DPHY mode */
 static const struct
 mipi_csi2phy_lane_regs lane_regs_x1e80100[] = {
@@ -368,7 +374,7 @@ static u8 phy_qcom_mipi_csi2_settle_cnt_calc(s64 link_freq, u32 timer_clk_rate)
 
 static void
 phy_qcom_mipi_csi2_gen2_config_lanes(struct mipi_csi2phy_device *csi2phy,
-				     u8 settle_cnt)
+				     u8 settle_cnt, bool skew_cal)
 {
 	const struct mipi_csi2phy_device_regs *regs = csi2phy_dev_to_regs(csi2phy);
 	const struct mipi_csi2phy_lane_regs *r = regs->init_seq;
@@ -381,8 +387,10 @@ phy_qcom_mipi_csi2_gen2_config_lanes(struct mipi_csi2phy_device *csi2phy,
 			val = settle_cnt & 0xff;
 			break;
 		case CSIPHY_SKEW_CAL:
-			/* TODO: support application of skew from dt flag */
-			continue;
+			if (!skew_cal)
+				continue;
+			val = r->reg_data;
+			break;
 		default:
 			val = r->reg_data;
 			break;
@@ -446,7 +454,8 @@ static int phy_qcom_mipi_csi2_lanes_enable(struct mipi_csi2phy_device *csi2phy,
 	writel(val, csi2phy->base +
 	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 0));
 
-	phy_qcom_mipi_csi2_gen2_config_lanes(csi2phy, settle_cnt);
+	phy_qcom_mipi_csi2_gen2_config_lanes(csi2phy, settle_cnt,
+					     cfg->link_freq > CSIPHY_SKEW_CAL_MIN_LINK_FREQ);
 
 	/* IRQ_MASK registers - disable all interrupts */
 	for (i = CSI_COMMON_STATUS_NUM; i < CSI_CTRL_STATUS_INDEX; i++) {
