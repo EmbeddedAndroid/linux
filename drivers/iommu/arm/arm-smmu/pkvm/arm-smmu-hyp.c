@@ -14,6 +14,11 @@
  * disabled. The other global register pages read as zero and ignore
  * writes. The host keeps the pages of its own banks.
  *
+ * Streams that the device tree gives the secure world keep the top groups
+ * and banks firmware programmed for them. The shadow bank is the one below,
+ * the hypervisor takes the secure banks' pages too, and a host group that
+ * could match such a stream is never valid.
+ *
  * Memory that leaves the host stage-2 leaves the shadow before the
  * transition completes, so no device the host programs can reach it.
  *
@@ -226,6 +231,11 @@ static u32 smmu_host_cbar(struct arm_smmu_pkvm_smmu *smmu, u32 val)
 	return smmu_filter_cbar(&smmu->l, val);
 }
 
+static u32 smmu_host_smr(struct arm_smmu_pkvm_smmu *smmu, u32 val)
+{
+	return smmu_filter_smr(smmu->secure, smmu->nr_secure, val);
+}
+
 static u32 smmu_host_s2cr(struct arm_smmu_pkvm_smmu *smmu, u32 val)
 {
 	return smmu_filter_s2cr(&smmu->l, smmu->cbar, val);
@@ -262,6 +272,7 @@ static void smmu_gr0_write(struct arm_smmu_pkvm_smmu *smmu, u32 off, u32 val)
 		if (n >= smmu->l.smr_host)
 			return;
 		smmu->smr[n] = val;
+		val = smmu_host_smr(smmu, val);
 	} else if (smmu_reg_in(off, ARM_SMMU_GR0_S2CR(0), SMMU_MAX_ENTRIES, &n)) {
 		if (n >= smmu->l.smr_host)
 			return;
@@ -394,13 +405,20 @@ static int smmu_donate_mmio(phys_addr_t pa, u64 nr_pages, void __iomem **va)
 	return 0;
 }
 
+/* The page of the bank secure group @g translates through */
+static void __iomem *smmu_secure_bank(struct arm_smmu_pkvm_smmu *smmu, u32 g)
+{
+	return smmu->cb + (FIELD_GET(ARM_SMMU_S2CR_CBNDX, smmu->s2cr[g]) -
+			   smmu->l.cb_shadow) * PAGE_SIZE;
+}
+
 /*
  * While the host is still trusted, before any instance is programmed: take
  * the global register pages, check the SMMU and decide the layout.
  */
 static int smmu_probe_device(struct arm_smmu_pkvm_smmu *smmu, struct io_pgtable_cfg *cfg)
 {
-	u32 id0, id1, id2, numpage, g;
+	u32 id0, id1, id2, numpage, nr_smr, nr_cb, g;
 	void __iomem *va;
 	int ret;
 
@@ -414,19 +432,24 @@ static int smmu_probe_device(struct arm_smmu_pkvm_smmu *smmu, struct io_pgtable_
 	id2 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID2);
 	if (!smmu_id_ok(id0, id1, id2, smmu->size, PAGE_SIZE))
 		return -EINVAL;
-	ret = smmu_layout_init(FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0),
-			       FIELD_GET(ARM_SMMU_ID1_NUMCB, id1), &smmu->l);
-	if (ret)
-		return ret;
-	smmu->l.cb_s1 = min(FIELD_GET(ARM_SMMU_ID1_NUMS2CB, id1), smmu->l.cb_host);
+	nr_smr = FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0);
+	nr_cb = FIELD_GET(ARM_SMMU_ID1_NUMCB, id1);
 
-	/* What the bootloader programmed, which the host driver takes over */
-	for (g = 0; g < smmu->l.smr_host; g++) {
+	/*
+	 * What firmware programmed: the secure world's entries, and those the
+	 * host driver takes over.
+	 */
+	for (g = 0; g < nr_smr; g++) {
 		smmu->smr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
 		smmu->s2cr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g));
 	}
-	for (g = 0; g < smmu->l.cb_host; g++)
+	for (g = 0; g < nr_cb; g++)
 		smmu->cbar[g] = readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(g));
+	ret = smmu_layout_secure(&smmu->l, nr_smr, nr_cb, smmu->secure,
+				 smmu->nr_secure, smmu->smr, smmu->s2cr, smmu->cbar);
+	if (ret)
+		return ret;
+	smmu->l.cb_s1 = min(FIELD_GET(ARM_SMMU_ID1_NUMS2CB, id1), smmu->l.cb_host);
 	smmu->scr0 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	if (smmu_boot_uses_shadow(&smmu->l, smmu->smr, smmu->s2cr))
 		return -EBUSY;
@@ -441,8 +464,15 @@ static int smmu_probe_device(struct arm_smmu_pkvm_smmu *smmu, struct io_pgtable_
 			return ret;
 	}
 	smmu->nr_global = numpage;
-	return smmu_donate_mmio(smmu->base + (u64)(numpage + smmu->l.cb_shadow) * PAGE_SIZE,
-				1, &smmu->cb);
+	ret = smmu_donate_mmio(smmu->base + (u64)(numpage + smmu->l.cb_shadow) * PAGE_SIZE,
+			       nr_cb - smmu->l.cb_shadow, &smmu->cb);
+	if (ret)
+		return ret;
+	for (g = smmu->l.smr_host; g < smmu->l.smr_host + smmu->nr_secure; g++)
+		if (!(readl_relaxed(smmu_secure_bank(smmu, g) + ARM_SMMU_CB_SCTLR) &
+		      ARM_SMMU_SCTLR_M))
+			return -EBUSY;
+	return 0;
 }
 
 /* The next-page prefetcher is off, as arm_mmu500_reset() has it for the host */
@@ -505,6 +535,31 @@ static bool smmu_shadow_ok(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
+ * A group of the secure world that no longer holds what firmware left, as
+ * after a reset, could match any stream: it is made invalid, and its
+ * stream faults. Returns whether every such group reads back invalid.
+ */
+static bool smmu_fence_secure(struct arm_smmu_pkvm_smmu *smmu)
+{
+	bool fenced = true;
+	u32 g, cb;
+
+	for (g = smmu->l.smr_host; g < smmu->l.smr_host + smmu->nr_secure; g++) {
+		cb = FIELD_GET(ARM_SMMU_S2CR_CBNDX, smmu->s2cr[g]);
+		if (smmu_secure_kept(smmu->smr[g], smmu->s2cr[g], smmu->cbar[cb],
+				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g)),
+				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g)),
+				     readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(cb)),
+				     readl_relaxed(smmu_secure_bank(smmu, g) + ARM_SMMU_CB_SCTLR)))
+			continue;
+		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+		if (readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g)) & ARM_SMMU_SMR_VALID)
+			fenced = false;
+	}
+	return fenced;
+}
+
+/*
  * Program the shadow bank, nest the host's entries on it from its copies
  * and invalidate what the SMMU cached.
  */
@@ -524,6 +579,8 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	 * Unmatched streams fault and what the SMMU cached is gone before the
 	 * entries are rewritten.
 	 */
+	if (!smmu_fence_secure(smmu))
+		return -EIO;
 	smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, smmu->scr0);
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	ret = smmu_tlb_sync(smmu);
@@ -535,7 +592,8 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	for (g = 0; g < smmu->l.smr_host; g++) {
 		writel_relaxed(smmu_host_s2cr(smmu, smmu->s2cr[g]),
 			       smmu->gr0 + ARM_SMMU_GR0_S2CR(g));
-		writel_relaxed(smmu->smr[g], smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+		writel_relaxed(smmu_host_smr(smmu, smmu->smr[g]),
+			       smmu->gr0 + ARM_SMMU_GR0_SMR(g));
 	}
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	ret = smmu_tlb_sync(smmu);
@@ -552,16 +610,19 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
  */
 
 /*
- * Make every stream fault, so that nothing the host programs reaches
- * memory. Returns whether the SMMU took it ("held").
+ * Make every stream but the secure world's fault, so that nothing the host
+ * programs reaches memory. Returns whether the SMMU took it ("held").
  */
 static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 {
 	u32 g, smr_any = 0, nr = FIELD_GET(ARM_SMMU_ID0_NUMSMRG,
 					   readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID0));
+	bool fenced;
 	int sync;
 
 	smmu->armed = false;
+	nr -= min(nr, smmu->nr_secure);
+	fenced = smmu_fence_secure(smmu);
 	writel_relaxed(ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG,
 		       smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	for (g = 0; g < nr; g++)
@@ -570,8 +631,8 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 	sync = smmu_tlb_sync(smmu);
 	for (g = 0; g < nr; g++)
 		smr_any |= readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
-	smmu->held = smmu_block_held(sync, nr, smr_any,
-				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
+	smmu->held = fenced && smmu_block_held(sync, nr, smr_any,
+					       readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
 	return smmu->held;
 }
 

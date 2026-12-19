@@ -78,6 +78,50 @@ static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 	       !of_property_present(np, "clocks");
 }
 
+/*
+ * The streams of the secure world on @np: those of the masters marked
+ * "iommu-protected", disabled ones included, as arm_smmu_of_xlate() reads
+ * them. A marked master of another IOMMU is not this driver's concern.
+ */
+static int __init arm_smmu_pkvm_add_secure(struct device_node *np,
+					   struct arm_smmu_pkvm_smmu *smmu)
+{
+	struct of_phandle_args args;
+	struct device_node *m;
+	int i, nr, ours;
+	u32 smm;
+
+	if (of_property_read_u32(np, "stream-match-mask", &smm))
+		smm = 0;
+	for_each_node_with_property(m, "iommu-protected") {
+		nr = of_count_phandle_with_args(m, "iommus", "#iommu-cells");
+		for (i = 0, ours = -1; i < nr; i++) {
+			if (of_parse_phandle_with_args(m, "iommus", "#iommu-cells", i, &args))
+				goto bad;
+			if (args.np == np)
+				ours = i;
+			of_node_put(args.np);
+			if (ours == i)
+				break;
+		}
+		if (ours < 0)
+			continue;
+		if (nr != 1)
+			goto bad;
+		if (smmu->nr_secure == ARM_SMMU_PKVM_MAX_SECURE ||
+		    smmu_secure_stream(args.args, args.args_count, smm,
+				       &smmu->secure[smmu->nr_secure]))
+			goto bad;
+		smmu->nr_secure++;
+	}
+	return 0;
+
+bad:
+	pr_warn("%pOF: iommu-protected stream not supported\n", m);
+	of_node_put(m);
+	return -EINVAL;
+}
+
 static int __init arm_smmu_pkvm_add(struct device_node *np,
 				    struct arm_smmu_pkvm_smmu *smmu)
 {
@@ -89,6 +133,9 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
+	ret = arm_smmu_pkvm_add_secure(np, smmu);
+	if (ret)
+		return ret;
 	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
 		return 0;
 

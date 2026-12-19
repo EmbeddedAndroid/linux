@@ -136,14 +136,29 @@ defers its probe of an instance the hypervisor takes until pKVM has
 initialised, or failed to, in which case the host drives the SMMU and
 DMA is not isolated.
 
+Streams of masters that the device tree marks ``iommu-protected`` belong
+to the secure world. Firmware must leave each one matched by a stream
+match group of its own that translates through an enabled stage-2
+context bank, those groups and banks being the top ones of the instance,
+before pKVM initialises. The hypervisor then takes the bank below them
+as its own, with a VMID none of them uses, hides the secure groups and
+banks from the host, takes their register pages, and never lets a host
+stream match group that could match a secure stream be valid. If two
+of the streams overlap or firmware left them otherwise, pKVM fails to
+initialise. The hypervisor does not restore the secure world's entries
+after an instance lost its state: a secure group that no longer holds
+what firmware left is made invalid, and its stream faults.
+
 Every MMU-500 is left to the host, and DMA is not isolated, if one of
 them is not coherent, if one is in a power domain or has clocks (it may
 be off when pKVM initialises) and the driver cannot program it at the
 first host access instead, which needs CONFIG_PM, if there is an NVIDIA
 (nvidia,smmu-500) or Marvell AP806 (marvell,ap806-smmu-500) MMU-500 or
-more than eight, if their register ranges are misaligned or overlap, or
-if "kvm-arm.iommu_pgt_mem" is too small for a mirror of the host
-stage-2.
+more than eight, if their register ranges are misaligned or overlap, if
+a marked master of an MMU-500 has more than one stream, if one instance
+has more than sixteen secure streams or has any and is programmed at the
+first host access, or if "kvm-arm.iommu_pgt_mem" is too small for a
+mirror of the host stage-2.
 The hypervisor takes one IOMMU driver, so once the MMU-500 driver is
 registered, an SMMUv3 on the same system is left to the host, as is any
 other SMMU (MMU-400, MMU-401, SMMUv1 or v2); the kernel warns about
@@ -151,13 +166,13 @@ each. pKVM fails to initialise if an instance it takes does not support
 the AArch64 4KB stage-2 granule, coherent table walks, stream matching
 or nested translation, or supports extended stream IDs or 64KB register
 pages, if it has fewer than two context banks or more banks than its
-register range holds, if firmware left a stream on the top context bank,
+register range holds, if firmware left a stream on the bank it takes,
 or if the secure world owns that bank. An instance programmed at the
 first host access is checked there instead, including that its address
 sizes cover the mirror, and blocked, every stream faulting, if a check
-fails; one refused for a stream on the top bank stays blocked. A host
-write of sCR0.CLIENTPD to such an instance blocks it the same way until
-the host next accesses its global registers.
+fails; one refused for a stream on the bank it takes stays blocked. A
+host write of sCR0.CLIENTPD to such an instance blocks it the same way
+until the host next accesses its global registers.
 
 An instance that loses its state while pKVM runs (a system suspend, a
 reset) is programmed again from the host's copies at the next host
