@@ -120,8 +120,9 @@ AArch64 4KB stage-2 granule, coherent table walks, stream matching or
 the non-secure state, or supports extended stream IDs, if it has fewer
 than two context banks or more banks than its register range holds, if
 firmware left a stream on the top context bank, or if the secure world
-owns that bank. A power-gated instance (below) is blocked instead,
-every stream faulting.
+owns that bank. A power-gated instance (below) is blocked at that
+access instead, every stream faulting, and its host driver fails to
+probe.
 
 An instance must keep its state while pKVM runs: the hypervisor does
 not program the top context bank again after a power loss it is not
@@ -140,7 +141,7 @@ next host access, at which a change to the mirror made meanwhile is
 invalidated. While the host uses it, a change to the mirror is
 invalidated at once; if that fails, the SMMU is blocked until the next
 host access. A block that does not take (an SMMU that does not answer)
-is tried again at the next change, which fails if it still does not,
+fails the change, or the next one if the block came from a host access,
 stopping the hypervisor.
 
 The hypervisor does not see the GPU's power or reset: from a power-up

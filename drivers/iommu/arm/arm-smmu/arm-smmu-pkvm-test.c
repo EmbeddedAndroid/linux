@@ -348,6 +348,7 @@ static void arm_smmu_pkvm_test_block_held(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, smmu_block_held(0, 25, 0, blocks));
 	/* An SMMU that does not answer */
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, 0));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, blocks));
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(-ETIMEDOUT, 25, 0, blocks));
 	/* A group still matches */
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, ARM_SMMU_SMR_VALID, blocks));

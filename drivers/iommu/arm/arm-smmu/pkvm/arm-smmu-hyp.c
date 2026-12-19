@@ -478,6 +478,7 @@ static void smmu_program_shadow(struct arm_smmu_pkvm_smmu *smmu)
 static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 {
 	u32 g;
+	int ret;
 
 	smmu_program_shadow(smmu);
 	if (!smmu_shadow_intact(&smmu->l,
@@ -485,8 +486,15 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 				readq_relaxed(smmu->cb + ARM_SMMU_CB_TTBR0),
 				shadow_pgt->cfg.arm_lpae_s2_cfg.vttbr))
 		return -EBUSY;
-	/* Unmatched streams fault before the entries are rewritten */
+	/*
+	 * Unmatched streams fault and what the SMMU cached is gone before the
+	 * entries are rewritten.
+	 */
 	smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, smmu->scr0);
+	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
+	ret = smmu_tlb_sync(smmu);
+	if (ret)
+		return ret;
 	for (g = 0; g < smmu->l.cb_host; g++)
 		writel_relaxed(smmu_host_cbar(smmu, smmu->cbar[g]),
 			       smmu->gr1 + ARM_SMMU_GR1_CBAR(g));
@@ -613,8 +621,9 @@ static void smmu_gated_park(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
- * A shadow change on a power-gated instance, which one it does not use
- * gets when it is next armed. Only a block that does not take fails it.
+ * A shadow change on a power-gated instance. One the host does not use, or
+ * that a block holds, is invalidated when it is next armed; only a block
+ * that does not take fails the change.
  */
 static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu)
 {
