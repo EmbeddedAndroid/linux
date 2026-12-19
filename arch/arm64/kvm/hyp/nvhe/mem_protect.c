@@ -1379,6 +1379,11 @@ int __pkvm_host_share_ffa(u64 pfn, u64 nr_pages)
 }
 
 /* FFA_MEM_LEND: out of the host stage-2 until reclaimed. */
+static void clean_inval_page(void *va, size_t size)
+{
+	dcache_clean_inval_poc((unsigned long)va, (unsigned long)va + size);
+}
+
 int __pkvm_host_lend_ffa(u64 pfn, u64 nr_pages)
 {
 	u64 phys = hyp_pfn_to_phys(pfn);
@@ -1392,6 +1397,12 @@ int __pkvm_host_lend_ffa(u64 pfn, u64 nr_pages)
 	ret = __host_check_page_state_range(phys, size, PKVM_PAGE_OWNED);
 	if (!ret)
 		ret = host_stage2_set_owner_locked(phys, size, PKVM_ID_FFA);
+	/*
+	 * The host can no longer reach the pages: no line it left dirty may
+	 * be written back over what the borrower stores there.
+	 */
+	if (!ret)
+		__apply_guest_page(hyp_phys_to_virt(phys), size, clean_inval_page);
 	host_unlock_component();
 
 	return ret;
