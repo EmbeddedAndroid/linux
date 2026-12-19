@@ -68,6 +68,7 @@ static void arm_smmu_pkvm_test_shadow(struct kunit *test)
 	const struct smmu_shadow_regs ok = {
 		.ttbr0	= 0x81234000,
 		.cbar	= CBAR(CBAR_TYPE_S2_TRANS, 255),
+		.cba2r	= ARM_SMMU_CBA2R_VA64,
 		.tcr	= 0x80023510,
 		.sctlr	= ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_HUPCF,
 	};
@@ -87,6 +88,10 @@ static void arm_smmu_pkvm_test_shadow(struct kunit *test)
 	r.cbar = CBAR(CBAR_TYPE_S2_TRANS, 1);
 	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
 	r.cbar = CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 255);
+	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
+	/* The AArch32 format reads the same VTCR differently */
+	r = ok;
+	r.cba2r = 0;
 	KUNIT_EXPECT_FALSE(test, smmu_shadow_intact(&l, &r, 0x81234000, 0x80023510));
 	/* RES1 as the SMMU reads it back */
 	r = ok;
@@ -384,8 +389,17 @@ static void arm_smmu_pkvm_test_gated_access(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smmu_gated_ready(false, false, false));
 	/* Powered off and up behind the hypervisor's back: armed again */
 	KUNIT_EXPECT_FALSE(test, smmu_gated_ready(true, true, false));
-	/* Refused before: retried, as it may have been reset since */
+	/* Not armed before: tried again, as it may have been reset since */
 	KUNIT_EXPECT_FALSE(test, smmu_gated_ready(true, false, false));
+}
+
+static void arm_smmu_pkvm_test_gated_boot(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, smmu_gated_boot_act(false, false), SMMU_BOOT_READ);
+	/* After a failed take too: the SMMU now holds the hypervisor's writes */
+	KUNIT_EXPECT_EQ(test, smmu_gated_boot_act(true, false), SMMU_BOOT_KEEP);
+	/* A retry would read the block, which leaves no stream on the shadow */
+	KUNIT_EXPECT_EQ(test, smmu_gated_boot_act(true, true), SMMU_BOOT_REFUSE);
 }
 
 static void arm_smmu_pkvm_test_gated_flush(struct kunit *test)
@@ -407,8 +421,9 @@ static void arm_smmu_pkvm_test_block_held(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, smmu_block_held(0, 25, 0, blocks));
 	/* An SMMU that does not answer */
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, 0));
-	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, blocks));
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(-ETIMEDOUT, 25, 0, blocks));
+	/* No stream match registers to block with */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, blocks));
 	/* A group still matches */
 	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, ARM_SMMU_SMR_VALID, blocks));
 	/* Reset: translation off, or unmatched streams bypass */
@@ -431,7 +446,7 @@ static void arm_smmu_pkvm_test_gated_park(struct kunit *test)
 						  ARM_SMMU_sCR0_GCFGFIE |
 						  ARM_SMMU_sCR0_USFCFG));
 	KUNIT_EXPECT_FALSE(test, smmu_gated_parks(0));
-	KUNIT_EXPECT_FALSE(test, smmu_gated_parks(~ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_FALSE(test, smmu_gated_parks((u32)~ARM_SMMU_sCR0_CLIENTPD));
 }
 
 static void arm_smmu_pkvm_test_gated_id(struct kunit *test)
@@ -459,6 +474,7 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_instances),
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_instance),
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_access),
+	KUNIT_CASE(arm_smmu_pkvm_test_gated_boot),
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_flush),
 	KUNIT_CASE(arm_smmu_pkvm_test_block_held),
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_park),

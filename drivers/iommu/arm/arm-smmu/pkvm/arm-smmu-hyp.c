@@ -78,9 +78,14 @@ static u64 poll_ticks;
 
 static int smmu_tlb_sync(struct arm_smmu_pkvm_smmu *smmu)
 {
+	int ret;
+
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_sTLBGSYNC);
-	return smmu_poll(!(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sTLBGSTATUS) &
-			   ARM_SMMU_sTLBGSTATUS_GSACTIVE));
+	ret = smmu_poll(!(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sTLBGSTATUS) &
+			  ARM_SMMU_sTLBGSTATUS_GSACTIVE));
+	/* No load from a page the sync fenced off goes before its end */
+	rmb();
+	return ret;
 }
 
 static int smmu_gated_flush(struct arm_smmu_pkvm_smmu *smmu);
@@ -89,7 +94,8 @@ static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu);
 
 /*
  * The shadow changed: every instance drops what it cached of it, nested
- * entries too. One that lost its state is programmed again instead.
+ * entries too. One that lost its state is programmed again instead, and
+ * one held blocked is left for its next take.
  */
 static int smmu_tlb_inv_shadow(void)
 {
@@ -105,6 +111,10 @@ static int smmu_tlb_inv_shadow(void)
 				ret = -EIO;
 			continue;
 		}
+		/* A block that holds matches no host stream */
+		if (!smmu->armed && smmu->held &&
+		    smmu_scr0_intact(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0)))
+			continue;
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 		if (smmu_tlb_sync(smmu))
 			ret = -ETIMEDOUT;
@@ -144,9 +154,8 @@ static size_t smmu_pgsize_idmap(size_t size, u64 paddr, size_t pgsize_bitmap)
 
 /*
  * Memory is mapped with pages so that an ownership change never splits a
- * block; MMIO with the largest blocks that fit, as it never changes owner.
- * A page inside such a block cannot be unmapped alone: that fails, and the
- * block stays mapped.
+ * block; MMIO with the largest blocks that fit, as pKVM takes none from
+ * the host after initialisation (io-pgtable-arm cannot split a block).
  */
 static int smmu_idmap(phys_addr_t start, phys_addr_t end, int prot, bool *inval)
 {
@@ -166,8 +175,6 @@ static int smmu_idmap(phys_addr_t start, phys_addr_t end, int prot, bool *inval)
 			iommu_iotlb_gather_init(&gather);
 			done = pgt->ops.unmap_pages(&pgt->ops, start, pgsize,
 						    size / pgsize, &gather);
-			if (!done && pgt->ops.iova_to_phys(&pgt->ops, start))
-				return -EINVAL;
 			if (done)
 				*inval = true;
 			else
@@ -457,7 +464,7 @@ static void smmu_shadow_cpre_off(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
- * The shadow bank. A fault aborts the transaction without being reported
+ * The shadow bank. A fault aborts the transaction without an interrupt
  * and, with every host bank nested here, must not stall the other
  * masters' transactions either (HUPCF).
  */
@@ -488,6 +495,7 @@ static bool smmu_shadow_ok(struct arm_smmu_pkvm_smmu *smmu)
 	struct smmu_shadow_regs r = {
 		.ttbr0	= readq_relaxed(smmu->cb + ARM_SMMU_CB_TTBR0),
 		.cbar	= readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(smmu->l.cb_shadow)),
+		.cba2r	= readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBA2R(smmu->l.cb_shadow)),
 		.tcr	= readl_relaxed(smmu->cb + ARM_SMMU_CB_TCR),
 		.sctlr	= readl_relaxed(smmu->cb + ARM_SMMU_CB_SCTLR),
 	};
@@ -532,6 +540,8 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	ret = smmu_tlb_sync(smmu);
 	smmu->armed = !ret;
+	if (!ret)
+		smmu->held = false;
 	return ret;
 }
 
@@ -614,11 +624,7 @@ static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
 		break;
 	}
 
-	ret = smmu_take_device(smmu);
-	if (ret)
-		return ret;
-	smmu->held = false;
-	return 0;
+	return smmu_take_device(smmu);
 }
 
 /*

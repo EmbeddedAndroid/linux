@@ -56,21 +56,23 @@ static int __init arm_smmu_pkvm_nr_cb(struct device_node *np)
 	if (of_property_read_u32(np, "#global-interrupts", &nr_global))
 		return -EINVAL;
 	nr_irq = of_irq_count(np);
-	return nr_irq > (int)nr_global ? nr_irq - nr_global : -EINVAL;
+	return nr_irq > 0 && (u32)nr_irq > nr_global ? nr_irq - nr_global : -EINVAL;
 }
 
 /*
  * The hypervisor reads an SMMU when KVM initialises, so it cannot take one
  * in a power domain or with clocks that the kernel may have turned off by
  * then, but for the Adreno SMMU, which it programs at the first host access
- * once the host powered it up. It does not clean its page tables either.
+ * once the host powered it up and blocks when runtime PM suspends it. It
+ * does not clean its page tables either.
  */
 static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 {
 	if (!of_dma_is_coherent(np))
 		return false;
 	if (of_device_is_compatible(np, "qcom,adreno-smmu"))
-		return of_property_present(np, "power-domains") &&
+		return IS_ENABLED(CONFIG_PM) &&
+		       of_property_present(np, "power-domains") &&
 		       arm_smmu_pkvm_nr_cb(np) > 0;
 	return !of_property_present(np, "power-domains") &&
 	       !of_property_present(np, "clocks");
