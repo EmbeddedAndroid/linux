@@ -1454,6 +1454,14 @@ static void a6xx_gmu_shutdown(struct a6xx_gmu *gmu)
 			goto force_off;
 
 		a6xx_gmu_clear_oob(&a6xx_gpu->gmu, GMU_OOB_GPU_SET);
+
+		/*
+		 * Without hw_init() since the last resume an IFPC GMU never
+		 * reaches its idle level, and its firmware reports an error on
+		 * PREPARE_SLUMBER from this state.
+		 */
+		if (gmu->idle_level == GMU_IDLE_STATE_IFPC)
+			goto force_off;
 	}
 
 	if (test_and_clear_bit(GMU_STATUS_OOB_PERF_SET, &gmu->status))
