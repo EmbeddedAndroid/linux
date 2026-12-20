@@ -36,21 +36,6 @@
 	video-firmware {
 		iommus = <&apps_smmu 0x1942 0x0>;
 	};
-
-	secure-bitstream {
-		iommus = <&apps_smmu 0x1941 0x4>;
-		iommu-protected;
-	};
-
-	secure-non-pixel {
-		iommus = <&apps_smmu 0x1944 0x0>;
-		iommu-protected;
-	};
-
-	secure-pixel {
-		iommus = <&apps_smmu 0x1943 0x0>;
-		iommu-protected;
-	};
 };
 
 &mdss_mdp {
