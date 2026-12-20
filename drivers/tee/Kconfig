@@ -17,6 +17,21 @@ config TEE_DMABUF_HEAPS
 	depends on HAS_DMA && DMABUF_HEAPS
 	default y
 
+config TEE_HEAP_KUNIT_TEST
+	bool "KUnit tests for the TEE protected memory heap" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && TEE_DMABUF_HEAPS
+	default KUNIT_ALL_TESTS
+	help
+	  Tests the grant path of the TEE protected memory heap against a
+	  fake pool: the grant at attach, the granted device address at
+	  map, the revoke at detach, a buffer kept from the pool after a
+	  failed revoke, and the refusals of a pool that cannot grant, a
+	  buffer that is not contiguous, a failed grant and an ungranted
+	  translated device. Run with
+	  "kunit.py run --arch=arm64 --kunitconfig=drivers/tee".
+
+	  If unsure, say N.
+
 source "drivers/tee/optee/Kconfig"
 source "drivers/tee/amdtee/Kconfig"
 source "drivers/tee/tstee/Kconfig"
