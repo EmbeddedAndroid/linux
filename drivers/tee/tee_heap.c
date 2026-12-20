@@ -458,6 +458,10 @@ int tee_heap_update_from_dma_buf(struct tee_device *teedev,
 
 	return rc;
 }
+
+#if IS_ENABLED(CONFIG_TEE_HEAP_KUNIT_TEST)
+#include "tee_heap_test.c"
+#endif
 #else
 int tee_device_register_dma_heap(struct tee_device *teedev __always_unused,
 				 enum tee_dma_heap_id id __always_unused,
