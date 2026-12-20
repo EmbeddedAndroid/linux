@@ -126,6 +126,51 @@ properties:
       - iommus
     additionalProperties: false
 
+  secure-bitstream:
+    type: object
+    description:
+      Secure bitstream context bank, for the compressed buffers of a secure session.
+    properties:
+      iommus:
+        maxItems: 1
+      iommu-protected:
+        type: boolean
+        description: The codec emits this stream ID only for protected traffic.
+    required:
+      - iommus
+      - iommu-protected
+    additionalProperties: false
+
+  secure-non-pixel:
+    type: object
+    description:
+      Secure non pixel context bank, for the internal buffers of a secure session.
+    properties:
+      iommus:
+        maxItems: 1
+      iommu-protected:
+        type: boolean
+        description: The codec emits this stream ID only for protected traffic.
+    required:
+      - iommus
+      - iommu-protected
+    additionalProperties: false
+
+  secure-pixel:
+    type: object
+    description:
+      Secure pixel context bank, for the uncompressed buffers of a secure session.
+    properties:
+      iommus:
+        maxItems: 1
+      iommu-protected:
+        type: boolean
+        description: The codec emits this stream ID only for protected traffic.
+    required:
+      - iommus
+      - iommu-protected
+    additionalProperties: false
+
   video-firmware:
     type: object
     description:
