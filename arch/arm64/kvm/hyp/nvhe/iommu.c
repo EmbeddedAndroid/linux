@@ -126,7 +126,11 @@ int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 	if (ret)
 		return ret;
 
-	return WARN_ON(pkvm_iommu_snapshot_host_stage2());
+	ret = WARN_ON(pkvm_iommu_snapshot_host_stage2());
+	if (ret || !pkvm_iommu_ops->enable)
+		return ret;
+
+	return pkvm_iommu_ops->enable();
 }
 
 int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
