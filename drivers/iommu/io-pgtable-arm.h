@@ -33,7 +33,7 @@
 #define arm_lpae_free_data(p)		kfree(p)
 
 #else
-#include "arm/arm-smmu-v3/pkvm/io-pgtable-arm-hyp.h"
+#include "io-pgtable-arm-hyp.h"
 #endif
 
 #endif /* IO_PGTABLE_ARM_H_ */
