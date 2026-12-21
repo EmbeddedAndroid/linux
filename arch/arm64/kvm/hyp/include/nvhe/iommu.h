@@ -8,6 +8,15 @@
 struct pkvm_iommu_ops {
 	int (*init)(void);
 	/*
+	 * Optional, called once host_stage2_idmap has mirrored the whole host
+	 * stage-2 and the snapshot has dropped host_mmu.lock, still on the one
+	 * CPU that initialises pKVM, with host_stage2_idmap already live. An
+	 * error fails pKVM initialisation and the core does not undo what
+	 * enable programmed: the driver must leave every instance, enabled or
+	 * not, in a state the host can reset.
+	 */
+	int (*enable)(void);
+	/*
 	 * Mirror [start, end) of the host stage-2 with IOMMU_* @prot, where 0
 	 * unmaps. Called with host_mmu.lock held. A range may already be mapped
 	 * with the same @prot, which must succeed.
