@@ -1,0 +1,7 @@
+# arm64 only: kunit.py run --arch=arm64 --kunitconfig=drivers/iommu/arm/arm-smmu
+CONFIG_KUNIT=y
+CONFIG_VIRTUALIZATION=y
+CONFIG_KVM=y
+CONFIG_ARM_SMMU=y
+CONFIG_ARM_SMMU_PKVM=y
+CONFIG_ARM_SMMU_PKVM_KUNIT_TEST=y
