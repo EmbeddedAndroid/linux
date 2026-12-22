@@ -56,8 +56,9 @@ struct smmu_mmio {
 
 /* What a shadow change does to an instance */
 enum smmu_flush_act {
-	SMMU_FLUSH_NONE,	/* a block holds */
+	SMMU_FLUSH_NONE,	/* not in use, or a block holds */
 	SMMU_FLUSH_INVAL,	/* invalidate, and block if that fails */
+	SMMU_FLUSH_BLOCK,	/* block, as an earlier one did not take */
 };
 
 /*
@@ -68,6 +69,11 @@ enum smmu_flush_act {
 struct arm_smmu_pkvm_smmu {
 	phys_addr_t		base;
 	size_t			size;
+	/*
+	 * A power-gated instance (nr_cb set) can only be read while the host
+	 * keeps it powered: the kernel gives the number of context banks.
+	 */
+	u32			nr_cb;
 
 	/* Register pages taken at init, given back if it fails */
 	struct smmu_mmio	mmio[3];
@@ -85,7 +91,17 @@ struct arm_smmu_pkvm_smmu {
 	bool			armed;		/* fully programmed, and so far intact */
 	bool			held;		/* blocked, which the SMMU took */
 	enum smmu_flush_act	flush;		/* in smmu_tlb_inv_shadow() */
+
+	/* Power-gated instances */
+	bool			in_use;		/* accessed since the host disabled it */
+	bool			snapped;	/* boot state read */
+	bool			refused;	/* firmware on the shadow bank, or blocked unread */
 };
+
+static inline bool smmu_power_gated(const struct arm_smmu_pkvm_smmu *smmu)
+{
+	return smmu->nr_cb;
+}
 
 static inline int smmu_layout_init(u32 nr_smr, u32 nr_cb, struct smmu_layout *l)
 {
@@ -400,6 +416,7 @@ static inline void smmu_shadow_bits(u32 id2, unsigned int *ias, unsigned int *oa
 /*
  * The instances the kernel described: page aligned, room for the two
  * global register pages and at least two banks, none overlapping another.
+ * The banks of a power-gated instance fit the upper half of its space.
  */
 static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 				       size_t nr, u64 page)
@@ -413,6 +430,11 @@ static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 
 		if (!a->base || ((a->base | a->size) & (page - 1)) ||
 		    a->size < 4 * page || a->base + a->size < a->base)
+			return -EINVAL;
+		if (smmu_power_gated(a) &&
+		    (((a->size / 2) & (page - 1)) ||
+		     a->nr_cb < 2 || a->nr_cb > SMMU_MAX_ENTRIES ||
+		     (u64)a->nr_cb * page > a->size / 2))
 			return -EINVAL;
 		for (j = 0; j < i; j++) {
 			const struct arm_smmu_pkvm_smmu *b = &smmus[j];
@@ -447,6 +469,18 @@ static inline u32 smmu_block_groups(u32 id0)
 }
 
 /*
+ * A power-gated instance's ID1 must describe the banks the kernel gave,
+ * in the upper half of the space.
+ */
+static inline bool smmu_gated_id_ok(u32 id1, u64 size, u32 nr_cb, u64 page)
+{
+	u32 numpage = 1 << (FIELD_GET(ARM_SMMU_ID1_NUMPAGENDXB, id1) + 1);
+
+	return FIELD_GET(ARM_SMMU_ID1_NUMCB, id1) == nr_cb &&
+	       (u64)numpage * page * 2 == size;
+}
+
+/*
  * Whether a block took, from its TLB sync, the number of groups, every
  * group read back ORed together, and sCR0 read back: no group matches and
  * unmatched streams fault. An SMMU that does not answer reads as zero.
@@ -455,6 +489,48 @@ static inline bool smmu_block_held(int sync, u32 nr_smr, u32 smr_any, u32 scr0)
 {
 	return !sync && nr_smr && !(smr_any & ARM_SMMU_SMR_VALID) &&
 	       smmu_scr0_intact(scr0);
+}
+
+enum smmu_boot_act {
+	SMMU_BOOT_READ,		/* read the state the host takes over */
+	SMMU_BOOT_KEEP,		/* use the copies read before */
+	SMMU_BOOT_REFUSE,	/* firmware left a stream on the shadow bank */
+};
+
+/*
+ * What an arming of a power-gated instance does with its boot state. It is
+ * read once: later armings find the hypervisor's own writes, so a refusal
+ * stands.
+ */
+static inline enum smmu_boot_act smmu_gated_boot_act(bool snapped, bool refused)
+{
+	if (refused)
+		return SMMU_BOOT_REFUSE;
+	return snapped ? SMMU_BOOT_KEEP : SMMU_BOOT_READ;
+}
+
+/*
+ * Whether a host access to a parked power-gated instance (blocked after
+ * its boot state was read, not in use since) leaves it parked: a read,
+ * where sCR0 reads back CLIENTPD, and a clear of the global fault status.
+ * A fault handler that runs after the park then cannot arm it again
+ * before the power-off; the host's programming does.
+ */
+static inline bool smmu_gated_parked_access(bool snapped, bool in_use, bool write,
+					    u32 off)
+{
+	return snapped && !in_use && (!write || off == ARM_SMMU_GR0_sGFSR);
+}
+
+/* What a shadow change does to a power-gated instance, from its state */
+static inline enum smmu_flush_act
+smmu_gated_flush_act(bool in_use, bool armed, bool held)
+{
+	if (!in_use)
+		return SMMU_FLUSH_NONE;
+	if (armed)
+		return SMMU_FLUSH_INVAL;
+	return held ? SMMU_FLUSH_NONE : SMMU_FLUSH_BLOCK;
 }
 
 #endif /* __ARM_SMMU_HYP_H */
