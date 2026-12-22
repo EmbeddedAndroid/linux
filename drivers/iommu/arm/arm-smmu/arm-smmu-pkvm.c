@@ -183,9 +183,12 @@ static int __init arm_smmu_pkvm_register(void)
 		i++;
 	}
 
-	/* The shadow maps all memory with pages: size the pool for that */
+	/*
+	 * The shadow maps all memory with pages: size the pool for that, and
+	 * for the empty table: its descriptor and up to 16 concatenated pages.
+	 */
 	ret = pkvm_iommu_register_driver(&kvm_nvhe_sym(arm_smmu_pkvm_ops),
-					 host_s2_pgtable_pages());
+					 host_s2_pgtable_pages() + 1 + 16);
 	if (ret)
 		goto out_free;
 	arm_smmu_pkvm_warn_others();
