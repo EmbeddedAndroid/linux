@@ -2136,6 +2136,12 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
+	/* Before anything maps or writes to the SMMU */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (res && !arm_smmu_pkvm_may_probe(res->start))
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for the hypervisor to take over\n");
+
 	smmu->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(smmu->base))
 		return PTR_ERR(smmu->base);
