@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iommu/iommu-protected.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: IOMMU master stream reserved for protected traffic
+
+maintainers:
+  - Tyler Baker <tyler.baker@oss.qualcomm.com>
+
+description:
+  Protected traffic is DMA that the secure world keeps from the host
+  operating system, such as content protection buffers of a video codec.
+  A master node marked iommu-protected emits the stream ID of its
+  "iommus" entry, or every ID of its masked set, only for protected
+  traffic. The stream IDs are fixed by the SoC; that the master uses
+  these ones for protected traffic only is fixed by the design of the
+  master and its firmware, so the property holds regardless of node
+  status. A master emitting both ordinary and protected streams describes
+  each protected stream in a dedicated subnode, as one boolean cannot say
+  which of several "iommus" entries it applies to; its device binding
+  must allow those subnodes and the property. The property describes the
+  stream only and does not indicate which software
+  programs the IOMMU or whether protection is active. Its absence says
+  nothing, and a consumer must not infer from it that a stream carries no
+  protected traffic.
+
+select:
+  required:
+    - iommu-protected
+
+properties:
+  iommu-protected:
+    type: boolean
+    description:
+      Every stream ID of the "iommus" entry carries protected traffic
+      only.
+
+  iommus:
+    maxItems: 1
+
+required:
+  - iommus
+
+additionalProperties: true
+
+examples:
+  - |
+    video-codec {
+        non-pixel {
+            iommus = <&apps_smmu 0x1940 0x0>;
+        };
+
+        pixel {
+            iommus = <&apps_smmu 0x1947 0x0>;
+        };
+
+        secure-non-pixel {
+            iommus = <&apps_smmu 0x1944 0x0>;
+            iommu-protected;
+        };
+
+        secure-bitstream {
+            iommus = <&apps_smmu 0x1941 0x4>;
+            iommu-protected;
+        };
+    };
