@@ -83,6 +83,14 @@ config ARM_SMMU_PKVM
 	  context banks, which the hypervisor nests on a stage-2 that
 	  mirrors the host stage-2.
 
+	  The protection covers only the instances that pKVM takes, and
+	  relies on firmware not programming them for the host and
+	  restoring them, or holding off DMA, after a power loss and, for
+	  the Adreno GPU SMMU, before its first programming; see
+	  Documentation/virt/kvm/arm/pkvm.rst. pKVM uses one IOMMU driver:
+	  once this one registers, which it tries first, an SMMUv3 is left
+	  to the host.
+
 	  Say Y here if you intend to enable KVM in protected mode on a
 	  system with MMU-500 SMMUs.
 
