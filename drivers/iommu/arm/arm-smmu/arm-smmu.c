@@ -2113,12 +2113,23 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
 }
 
+/*
+ * Ask pKVM to block a power-gated SMMU it owns: CLIENTPD reads back only
+ * if the block held.
+ */
+static bool arm_smmu_pkvm_park(struct arm_smmu_device *smmu)
+{
+	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
+	return arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sCR0) & ARM_SMMU_sCR0_CLIENTPD;
+}
+
 static int arm_smmu_device_probe(struct platform_device *pdev)
 {
 	struct resource *res;
 	struct arm_smmu_device *smmu;
 	struct device *dev = &pdev->dev;
 	int num_irqs, i, err;
+	int nr_fault_irqs = 0;
 	u32 global_irqs, pmu_irqs;
 	irqreturn_t (*global_fault)(int irq, void *dev);
 
@@ -2231,6 +2242,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 				       "arm-smmu global fault", smmu);
 		if (err)
 			goto err_impl_suspend;
+		nr_fault_irqs++;
 	}
 
 	platform_set_drvdata(pdev, smmu);
@@ -2271,6 +2283,18 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	return 0;
 
 err_impl_suspend:
+	/*
+	 * pKVM programs a power-gated SMMU at the first register access and
+	 * invalidates it until it is disabled: disable it while it still has
+	 * its interconnect vote and power, with no fault handler left to
+	 * program it again.
+	 */
+	if (dev->pm_domain && arm_smmu_pkvm_owns(smmu->ioaddr)) {
+		while (nr_fault_irqs--)
+			devm_free_irq(dev, platform_get_irq(pdev, nr_fault_irqs), smmu);
+		if (!arm_smmu_pkvm_park(smmu))
+			dev_err(dev, "pKVM did not block the SMMU before power-off\n");
+	}
 	if (smmu->impl && smmu->impl->runtime_suspend)
 		smmu->impl->runtime_suspend(smmu);
 	clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
@@ -2284,13 +2308,16 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
 		dev_notice(&pdev->dev, "disabling translation\n");
 
-	arm_smmu_rpm_get(smmu);
-	/* Turn the thing off */
-	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
-	arm_smmu_rpm_put(smmu);
+	if (!arm_smmu_rpm_get(smmu)) {
+		/* Turn the thing off */
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
+		arm_smmu_rpm_put(smmu);
+	}
 
 	if (pm_runtime_enabled(smmu->dev)) {
-		pm_runtime_force_suspend(smmu->dev);
+		/* Still active: keep its clocks on */
+		if (pm_runtime_force_suspend(smmu->dev))
+			return;
 	} else {
 		if (smmu->impl && smmu->impl->runtime_suspend)
 			smmu->impl->runtime_suspend(smmu);
@@ -2336,12 +2363,26 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
 static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
 {
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+	bool park = smmu->dev->pm_domain && arm_smmu_pkvm_owns(smmu->ioaddr);
 	int ret;
+
+	/*
+	 * pKVM only takes an SMMU in a power domain if it can program it
+	 * at the next register access after a power loss. It may access the
+	 * SMMU until it is blocked: block it before the interconnect vote is
+	 * dropped, and keep the power on if the block does not hold.
+	 */
+	if (park && !arm_smmu_pkvm_park(smmu))
+		return -EBUSY;
 
 	if (smmu->impl && smmu->impl->runtime_suspend) {
 		ret = smmu->impl->runtime_suspend(smmu);
-		if (ret)
+		if (ret) {
+			/* It stays active, and blocked until programmed */
+			if (park)
+				arm_smmu_device_reset(smmu);
 			return ret;
+		}
 	}
 
 	clk_bulk_disable(smmu->num_clks, smmu->clks);

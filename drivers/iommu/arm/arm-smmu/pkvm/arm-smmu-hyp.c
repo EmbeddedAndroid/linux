@@ -23,6 +23,17 @@
  * the stream routing and the SMMU state intact: this driver adds no SCM
  * filter.
  *
+ * The MMU-500 of the Adreno GPU is in the GPU's power domain and can only
+ * be accessed while the host keeps it powered and clocked, which it does
+ * for every access to its registers. The hypervisor programs ("arms") it
+ * at the first host access after the host stopped using it, or after it
+ * lost its state, and invalidates shadow changes only while the host uses
+ * it. Before runtime suspend the host writes sCR0.CLIENTPD, which the
+ * hypervisor turns into a block. Only a block that reads back lets it skip
+ * the invalidations until the next arming; after a failed one the instance
+ * stays in use. The SMMU bypasses from a power-up until it is armed,
+ * unless firmware restores its state.
+ *
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
@@ -103,14 +114,22 @@ static bool smmu_intact(struct arm_smmu_pkvm_smmu *smmu);
 static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu);
 
 /*
- * What a shadow change does to an instance: one whose confirmed block
- * still holds is left alone, as nothing translates there, and is
- * invalidated when next programmed.
+ * What a shadow change does to an instance: a power-gated one the host does
+ * not use, and one whose confirmed block still holds, are left alone, as
+ * nothing translates there, and are invalidated when next programmed.
  */
 static enum smmu_flush_act smmu_inv_act(struct arm_smmu_pkvm_smmu *smmu)
 {
-	if (!smmu->armed && smmu->held &&
-	    smmu_scr0_intact(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0)))
+	bool gated = smmu_power_gated(smmu);
+	u32 scr0 = 0;
+
+	/* A parked power-gated instance may be off */
+	if (!smmu->armed && smmu->held && (!gated || smmu->in_use))
+		scr0 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0);
+	if (gated)
+		return smmu_gated_flush_act(smmu->in_use, smmu->armed,
+					    smmu->held, scr0);
+	if (!smmu->armed && smmu->held && smmu_scr0_intact(scr0))
 		return SMMU_FLUSH_NONE;
 	return SMMU_FLUSH_INVAL;
 }
@@ -141,11 +160,20 @@ static int smmu_tlb_inv_shadow(void)
 		smmu_tlb_sync_start(smmu);
 	}
 	for_each_smmu(smmu) {
-		if (smmu->flush != SMMU_FLUSH_INVAL)
-			continue;
-		if ((smmu_tlb_sync_wait(smmu) || !(smmu->armed && smmu_intact(smmu))) &&
-		    smmu_restore(smmu) == -EIO)
-			ret = -EIO;
+		switch (smmu->flush) {
+		case SMMU_FLUSH_NONE:
+			break;
+		case SMMU_FLUSH_INVAL:
+			if ((smmu_tlb_sync_wait(smmu) ||
+			     !(smmu->armed && smmu_intact(smmu))) &&
+			    smmu_restore(smmu) == -EIO)
+				ret = -EIO;
+			break;
+		case SMMU_FLUSH_BLOCK:
+			if (!smmu_block(smmu))
+				ret = -EIO;
+			break;
+		}
 	}
 	hyp_spin_unlock(&smmu_lock);
 	return ret;
@@ -360,13 +388,15 @@ static void smmu_gr1_write(struct arm_smmu_pkvm_smmu *smmu, u32 off, u32 val)
 }
 
 static bool smmu_access(struct arm_smmu_pkvm_smmu *smmu);
+static bool smmu_gated_access(struct arm_smmu_pkvm_smmu *smmu);
+static void smmu_gated_park(struct arm_smmu_pkvm_smmu *smmu);
 
 static bool smmu_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 {
 	u32 rt = FIELD_GET(ESR_ELx_SRT_MASK, esr);
 	struct arm_smmu_pkvm_smmu *smmu;
+	bool gated, parked, reach;
 	u64 off, val;
-	bool reach;
 
 	if (!smmus_ready)
 		return false;
@@ -381,9 +411,23 @@ static bool smmu_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 		return false;
 
 	hyp_spin_lock(&smmu_lock);
+	gated = smmu_power_gated(smmu);
 	val = rt == 31 ? 0 : lower_32_bits(regs->regs[rt]);
-	/* Past GR1, or refused: reads as 0 */
-	reach = off < 2 * PAGE_SIZE && smmu_access(smmu);
+	if (gated && (esr & ESR_ELx_WNR) && off == ARM_SMMU_GR0_sCR0 &&
+	    (val & ARM_SMMU_sCR0_CLIENTPD)) {
+		smmu_gated_park(smmu);
+		hyp_spin_unlock(&smmu_lock);
+		return true;
+	}
+	parked = gated && smmu_gated_parked_access(smmu->snapped, smmu->in_use,
+						   esr & ESR_ELx_WNR, off);
+	/* Past GR1, refused, or parked and maybe off: reads as 0 */
+	if (parked)
+		reach = false;
+	else if (gated)
+		reach = off < 2 * PAGE_SIZE && smmu_gated_access(smmu);
+	else
+		reach = off < 2 * PAGE_SIZE && smmu_access(smmu);
 	if (esr & ESR_ELx_WNR) {
 		if (!reach)
 			smmu_host_copy(smmu, off, val, PAGE_SIZE);
@@ -393,7 +437,9 @@ static bool smmu_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 			smmu_gr1_write(smmu, off - PAGE_SIZE, val);
 	} else {
 		val = 0;
-		if (reach && off < PAGE_SIZE)
+		if (parked && off == ARM_SMMU_GR0_sCR0)
+			val = ARM_SMMU_sCR0_CLIENTPD;
+		else if (reach && off < PAGE_SIZE)
 			val = smmu_gr0_read(smmu, off);
 		else if (reach)
 			val = smmu_gr1_read(smmu, off - PAGE_SIZE);
@@ -578,6 +624,7 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	smmu->armed = false;
 	if (!smmu_set_shadow(smmu, shadow_pgt))
 		return -EBUSY;
+	smmu->nested = true;
 	/*
 	 * Unmatched streams fault and what the SMMU cached is gone before the
 	 * entries are rewritten. Faults are reported once it is armed, so a
@@ -610,6 +657,12 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
+ * Power-gated instances. The host only accesses the registers with the
+ * SMMU powered and clocked; the hypervisor touches it only then, or while
+ * the host uses it.
+ */
+
+/*
  * Make every stream fault, so that nothing the host programs reaches
  * memory. A transaction that a host bank stalled before does not match the
  * groups again when the host retries it, but it translates again, and then
@@ -627,8 +680,11 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 		       smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	for (g = 0; g < nr; g++)
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_SMR(g));
-	/* Before the TLBI, which drops what was walked from the shadow */
-	on_empty = smmu_set_shadow(smmu, empty_pgt);
+	/*
+	 * Before the TLBI, which drops what was walked from the shadow. The
+	 * bank of an instance never programmed may be firmware's.
+	 */
+	on_empty = !smmu->nested || smmu_set_shadow(smmu, empty_pgt);
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	sync = smmu_tlb_sync(smmu);
 	for (g = 0; g < nr; g++)
@@ -637,6 +693,60 @@ static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
 				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0),
 				     on_empty);
 	return smmu->held;
+}
+
+/*
+ * Check the SMMU and program it from the host's copies. The state the host
+ * takes over is read once, at the first arming. If its checks fail before
+ * that, the instance is refused for good. @scr0 is sCR0 as the SMMU had it
+ * before that arming's first write.
+ */
+static int smmu_arm(struct arm_smmu_pkvm_smmu *smmu, u32 scr0)
+{
+	u32 id0, id1, id2, g;
+	struct smmu_layout l;
+	int ret;
+
+	id0 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID0);
+	id1 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID1);
+	id2 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID2);
+	if (!smmu_ids_ok(id0, id1, id2, readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID7),
+			 smmu->size, PAGE_SIZE) ||
+	    !smmu_gated_id_ok(id1, smmu->size, smmu->nr_cb, PAGE_SIZE) ||
+	    smmu_id_size_to_bits(FIELD_GET(ARM_SMMU_ID2_IAS, id2)) < shadow_pgt->cfg.ias ||
+	    smmu_id_size_to_bits(FIELD_GET(ARM_SMMU_ID2_OAS, id2)) < shadow_pgt->cfg.oas)
+		return -EINVAL;
+	ret = smmu_layout_init(FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0), smmu->nr_cb, &l);
+	if (ret)
+		return ret;
+	l.cb_s1 = smmu_cb_s1(&l, id1);
+
+	switch (smmu_gated_boot_act(smmu->snapped, smmu->refused)) {
+	case SMMU_BOOT_REFUSE:
+		return -EBUSY;
+	case SMMU_BOOT_READ:
+		for (g = 0; g < l.smr_host; g++) {
+			smmu->smr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+			smmu->s2cr[g] = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_S2CR(g));
+		}
+		for (g = 0; g < l.cb_host; g++)
+			smmu->cbar[g] = readl_relaxed(smmu->gr1 + ARM_SMMU_GR1_CBAR(g));
+		smmu->scr0 = scr0;
+		/* Only the groups and stage-2 banks change, the rest is set at init */
+		smmu->l.smr_host = l.smr_host;
+		smmu->l.cb_s1 = l.cb_s1;
+		smmu->snapped = true;
+		smmu->refused = smmu_boot_uses_shadow(&l, smmu->smr, smmu->s2cr, smmu->cbar);
+		if (smmu->refused)
+			return -EBUSY;
+		break;
+	case SMMU_BOOT_KEEP:
+		if (l.smr_host != smmu->l.smr_host || l.cb_s1 != smmu->l.cb_s1)
+			return -EINVAL;
+		break;
+	}
+
+	return smmu_take_device(smmu);
 }
 
 /*
@@ -652,19 +762,96 @@ static bool smmu_intact(struct arm_smmu_pkvm_smmu *smmu)
 /*
  * An instance that lost its state (a reset, a power loss) or whose
  * invalidation timed out is programmed again from the host's copies, or
- * blocked if it cannot be. -EIO if the block did not take either.
+ * blocked if it cannot be. -EIO if the block did not take either. A
+ * power-gated one is checked as at each arming.
  */
 static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu)
 {
-	if (!smmu_take_device(smmu))
+	int ret;
+
+	if (smmu_power_gated(smmu))
+		ret = smmu_arm(smmu, readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
+	else
+		ret = smmu_take_device(smmu);
+	if (!ret)
 		return 0;
 	return smmu_block(smmu) ? -EBUSY : -EIO;
 }
 
-/* Before a host access: whether it may go on */
+/* Before a host access to an always-on instance: whether it may go on */
 static bool smmu_access(struct arm_smmu_pkvm_smmu *smmu)
 {
 	return (smmu->armed && smmu_intact(smmu)) || !smmu_restore(smmu);
+}
+
+/*
+ * Before a host access to the global registers, which the host makes with
+ * the SMMU powered and clocked: whether it may go on. Before programming
+ * the SMMU, the hypervisor's own sCR0 write makes unmatched streams fault;
+ * it cannot cover the time since the power-up. A block follows if the SMMU
+ * cannot be programmed.
+ */
+static bool smmu_gated_access(struct arm_smmu_pkvm_smmu *smmu)
+{
+	u32 scr0;
+
+	/* In use since the host last disabled it, and still as programmed */
+	if (smmu->in_use && smmu->armed && smmu_intact(smmu))
+		return true;
+	smmu->in_use = true;
+	smmu->armed = false;
+	scr0 = readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0);
+	writel_relaxed(ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG,
+		       smmu->gr0 + ARM_SMMU_GR0_sCR0);
+	if (smmu_arm(smmu, scr0)) {
+		/* The block clears the groups before their boot state was read */
+		if (!smmu->snapped) {
+			smmu->snapped = true;
+			smmu->refused = true;
+		}
+		smmu_block(smmu);
+	}
+	return smmu->armed;
+}
+
+/*
+ * The host disables the SMMU before it powers it off: every stream faults
+ * and the hypervisor leaves it alone until the host programs it again
+ * (smmu_gated_parked_access()). If the block does not take, the SMMU stays
+ * in use and sCR0 does not read back CLIENTPD, so the host keeps it
+ * powered. A first access that disables it arms it first, as the block
+ * clears the groups the boot state is read from.
+ */
+static void smmu_gated_park(struct arm_smmu_pkvm_smmu *smmu)
+{
+	/* Parked already, and maybe off */
+	if (smmu->snapped && !smmu->in_use)
+		return;
+	if (!smmu->snapped)
+		smmu_gated_access(smmu);
+	smmu->in_use = !smmu_block(smmu);
+}
+
+/*
+ * A power-gated instance at init: take its global register pages and its
+ * shadow bank's page without touching the SMMU, which may be off. The
+ * groups are known once it is armed.
+ */
+static int smmu_probe_gated(struct arm_smmu_pkvm_smmu *smmu)
+{
+	int ret;
+
+	ret = smmu_layout_init(1, smmu->nr_cb, &smmu->l);
+	if (ret)
+		return ret;
+	smmu->l.smr_host = 0;
+	smmu->nr_global = smmu->size / 2 / PAGE_SIZE;
+	ret = smmu_donate_mmio(smmu, smmu->base, smmu->nr_global, &smmu->gr0);
+	if (ret)
+		return ret;
+	smmu->gr1 = smmu->gr0 + PAGE_SIZE;
+	return smmu_donate_mmio(smmu, smmu->base + smmu->size / 2 + smmu->l.cb_shadow * PAGE_SIZE,
+				1, &smmu->cb);
 }
 
 /*
@@ -674,8 +861,9 @@ static bool smmu_access(struct arm_smmu_pkvm_smmu *smmu)
  * nor reach it afterwards. The checks of alignment, bounds and overlap do
  * not authenticate the device tree, and the array must list every MMU-500
  * the host can program. Every instance is checked before any is
- * programmed. An error fails pkvm_iommu_init(), and pKVM with it, after
- * the pages taken so far are given back.
+ * programmed, a power-gated one only by its description: its ID registers
+ * are read at each arming. An error fails pkvm_iommu_init(), and pKVM with
+ * it, after the pages taken so far are given back.
  */
 static int smmu_init(void)
 {
@@ -714,7 +902,8 @@ static int smmu_init(void)
 	hyp_spin_lock_init(&smmu_lock);
 
 	for_each_smmu(smmu) {
-		ret = smmu_probe_device(smmu, &cfg);
+		ret = smmu_power_gated(smmu) ? smmu_probe_gated(smmu) :
+					       smmu_probe_device(smmu, &cfg);
 		if (ret)
 			goto out_reclaim;
 	}
@@ -777,8 +966,11 @@ static int smmu_enable(void)
 	struct arm_smmu_pkvm_smmu *smmu, *done;
 	int ret;
 
+	/* A power-gated instance is armed at the first host access */
 	for_each_smmu(smmu) {
 		smmu->l.shadow_ias = shadow_pgt->cfg.ias;
+		if (smmu_power_gated(smmu))
+			continue;
 		ret = smmu_take_device(smmu);
 		if (ret)
 			goto undo;
@@ -787,8 +979,10 @@ static int smmu_enable(void)
 	return 0;
 
 undo:
+	/* Not a power-gated one: it was not touched, and may be off */
 	for (done = kvm_hyp_arm_smmu_pkvm_smmus; done <= smmu; done++)
-		smmu_untake(done);
+		if (!smmu_power_gated(done))
+			smmu_untake(done);
 	return ret;
 }
 

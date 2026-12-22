@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_irq.h>
 
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
@@ -48,13 +49,39 @@ bool arm_smmu_pkvm_owns(phys_addr_t base)
 }
 
 /*
+ * The bindings give the Adreno SMMU one context interrupt per bank after
+ * the global ones. The SMMU may be off here, so the hypervisor checks the
+ * count against ID1 at each arming, and blocks the SMMU if they differ.
+ */
+static int __init arm_smmu_pkvm_nr_cb(struct device_node *np)
+{
+	u32 nr_global;
+	int nr_irq;
+
+	if (of_property_read_u32(np, "#global-interrupts", &nr_global))
+		return -EINVAL;
+	nr_irq = of_irq_count(np);
+	return nr_irq > 0 && (u32)nr_irq > nr_global ? nr_irq - nr_global : -EINVAL;
+}
+
+/*
  * The hypervisor reads an SMMU when KVM initialises, so it cannot take one
  * in a power domain or with clocks that the kernel may have turned off by
- * then. It does not clean its page tables either.
+ * then, but for the Adreno SMMU, which it programs at the first host access
+ * once the host powered it up and blocks when runtime PM suspends it: that
+ * needs its power domain under genpd, as arm-smmu only uses runtime PM,
+ * which writes sCR0.CLIENTPD before a power-off, with one. It does not
+ * clean its page tables either.
  */
 static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 {
-	return of_dma_is_coherent(np) && !of_property_present(np, "power-domains") &&
+	if (!of_dma_is_coherent(np))
+		return false;
+	if (of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS_OF) &&
+		       of_property_present(np, "power-domains") &&
+		       arm_smmu_pkvm_nr_cb(np) > 0;
+	return !of_property_present(np, "power-domains") &&
 	       !of_property_present(np, "clocks");
 }
 
@@ -69,19 +96,31 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
+	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return 0;
+
+	ret = arm_smmu_pkvm_nr_cb(np);
+	if (ret < 0)
+		return ret;
+	smmu->nr_cb = ret;
 	return 0;
 }
 
 /*
  * The ID checks the hypervisor makes when it takes the instance, made here
  * so that pKVM still starts, without DMA isolation, if one would fail. The
- * instance has no clocks or power domain, so it can be read this early.
+ * instance has no clocks or power domain, so it can be read this early, but
+ * for a power-gated one, which may be off and which EL2 checks at each
+ * arming.
  */
 static bool __init arm_smmu_pkvm_ids_ok(const struct arm_smmu_pkvm_smmu *smmu)
 {
-	void __iomem *gr0 = ioremap(smmu->base, PAGE_SIZE);
+	void __iomem *gr0;
 	bool ok;
 
+	if (smmu_power_gated(smmu))
+		return true;
+	gr0 = ioremap(smmu->base, PAGE_SIZE);
 	if (!gr0)
 		return false;
 	ok = smmu_ids_ok(readl_relaxed(gr0 + ARM_SMMU_GR0_ID0),
