@@ -9,13 +9,17 @@
 
 #define pr_fmt(fmt) "arm-smmu: " fmt
 
+#include <linux/export.h>
 #include <linux/gfp.h>
+#include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
+
+#include <kunit/visibility.h>
 
 #include "arm-smmu.h"
 #include "pkvm/arm-smmu-hyp.h"
@@ -84,6 +88,124 @@ static bool __init arm_smmu_pkvm_supported(struct device_node *np)
 	       !of_property_present(np, "clocks");
 }
 
+/*
+ * Parse the single "iommus" entry of master @m marked "iommu-protected":
+ * returns 1 with args->args populated (and args->np cleared) if it targets
+ * @np, 0 if it targets another IOMMU, or -EINVAL if "iommus" is missing,
+ * unparsable, or has multiple entries.
+ */
+VISIBLE_IF_KUNIT int arm_smmu_pkvm_secure_entry(struct device_node *m,
+						struct device_node *np,
+						struct of_phandle_args *args)
+{
+	bool match;
+
+	if (of_count_phandle_with_args(m, "iommus", "#iommu-cells") != 1 ||
+	    of_parse_phandle_with_args(m, "iommus", "#iommu-cells", 0, args))
+		return -EINVAL;
+	match = args->np == np;
+	of_node_put(args->np);
+	args->np = NULL;
+	return match;
+}
+EXPORT_SYMBOL_IF_KUNIT(arm_smmu_pkvm_secure_entry);
+
+/*
+ * Whether firmware left a valid group matching exactly the secure stream
+ * @sec among the @nr groups at @gr0, as pKVM keeps it.
+ */
+static bool __init arm_smmu_pkvm_secure_programmed(void __iomem *gr0, u32 nr, u32 sec)
+{
+	u32 g;
+
+	for (g = 0; g < nr; g++)
+		if (smmu_smr_norm(readl_relaxed(gr0 + ARM_SMMU_GR0_SMR(g))) ==
+		    (ARM_SMMU_SMR_VALID | smmu_smr_norm(sec)))
+			return true;
+	return false;
+}
+
+/*
+ * Once the driver is registered, name the masters whose protected stream
+ * faults: on the GPU SMMU until the secure world programs it after each
+ * power-up, elsewhere if firmware did not program it. Only for the log:
+ * the hypervisor decides again at init, and fails it on an SMMU without
+ * stream matching.
+ */
+static void __init arm_smmu_pkvm_warn_secure(struct device_node *np,
+					     const struct arm_smmu_pkvm_smmu *smmu)
+{
+	struct of_phandle_args args;
+	void __iomem *gr0 = NULL;
+	struct device_node *m;
+	u32 id0, nr = 0, smm, sec;
+
+	if (!smmu->nr_secure)
+		return;
+	if (!smmu_power_gated(smmu)) {
+		gr0 = ioremap(smmu->base, SZ_4K);
+		if (!gr0)
+			return;
+		id0 = readl_relaxed(gr0 + ARM_SMMU_GR0_ID0);
+		if (id0 & ARM_SMMU_ID0_SMS)
+			nr = FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0);
+	}
+	if (of_property_read_u32(np, "stream-match-mask", &smm))
+		smm = 0;
+	for_each_node_with_property(m, "iommu-protected") {
+		if (arm_smmu_pkvm_secure_entry(m, np, &args) != 1 ||
+		    smmu_secure_stream(args.args, args.args_count, smm, &sec))
+			continue;
+		if (!gr0)
+			pr_warn("%pOF: protected stream faults after each GPU power-up until the secure world programs it again\n",
+				m);
+		else if (nr && !arm_smmu_pkvm_secure_programmed(gr0, nr, sec))
+			pr_warn("%pOF: protected stream not programmed by firmware, it faults\n",
+				m);
+	}
+	if (gr0)
+		iounmap(gr0);
+}
+
+/*
+ * The streams of the secure world on @np: those of the masters marked
+ * "iommu-protected", disabled ones included, as arm_smmu_of_xlate() reads
+ * them. A malformed mark or two marks that can match one stream decline
+ * the driver, as the device tree then does not say which streams are
+ * reserved. Marks that overlap only on ID bits the SMMU does not implement
+ * are found at pKVM initialisation.
+ */
+static int __init arm_smmu_pkvm_add_secure(struct device_node *np,
+					   struct arm_smmu_pkvm_smmu *smmu)
+{
+	struct of_phandle_args args;
+	struct device_node *m;
+	u32 smm, i, *sec;
+	int ret;
+
+	if (of_property_read_u32(np, "stream-match-mask", &smm))
+		smm = 0;
+	for_each_node_with_property(m, "iommu-protected") {
+		ret = arm_smmu_pkvm_secure_entry(m, np, &args);
+		if (!ret)
+			continue;
+		sec = &smmu->secure[smmu->nr_secure];
+		if (ret < 0 || smmu->nr_secure == ARM_SMMU_PKVM_MAX_SECURE ||
+		    smmu_secure_stream(args.args, args.args_count, smm, sec))
+			goto bad;
+		for (i = 0; i < smmu->nr_secure; i++)
+			if (smmu_smr_overlap(smmu->secure[i], *sec, SMMU_SMR_ID))
+				goto bad;
+		smmu->nr_secure++;
+	}
+	return 0;
+
+bad:
+	pr_warn("%pOF: iommu-protected stream not supported, every MMU-500 left to the host\n", m);
+	of_node_put(m);
+	return -EOPNOTSUPP;
+}
+
 static int __init arm_smmu_pkvm_add(struct device_node *np,
 				    struct arm_smmu_pkvm_smmu *smmu)
 {
@@ -95,6 +217,9 @@ static int __init arm_smmu_pkvm_add(struct device_node *np,
 		return ret;
 	smmu->base = res.start;
 	smmu->size = resource_size(&res);
+	ret = arm_smmu_pkvm_add_secure(np, smmu);
+	if (ret)
+		return ret;
 	if (!of_device_is_compatible(np, "qcom,adreno-smmu"))
 		return 0;
 
@@ -185,6 +310,10 @@ static int __init arm_smmu_pkvm_register(void)
 		ret = arm_smmu_pkvm_add(np, &smmus[i]);
 		if (ret) {
 			of_node_put(np);
+			if (ret == -EOPNOTSUPP) {
+				free_pages_exact(smmus, size);
+				return 0;
+			}
 			goto out_free;
 		}
 		arm_smmu_pkvm_bases[i] = smmus[i].base;
@@ -202,6 +331,10 @@ static int __init arm_smmu_pkvm_register(void)
 	if (ret)
 		goto out_free;
 	arm_smmu_pkvm_warn_others();
+	i = 0;
+	for_each_compatible_node(np, NULL, "arm,mmu-500")
+		if (of_device_is_available(np))
+			arm_smmu_pkvm_warn_secure(np, &smmus[i++]);
 
 	/* The array belongs to the hypervisor once KVM is initialised */
 	kvm_hyp_arm_smmu_pkvm_smmus = smmus;

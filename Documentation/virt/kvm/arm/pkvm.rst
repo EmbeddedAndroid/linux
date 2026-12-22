@@ -122,18 +122,22 @@ With ``CONFIG_ARM_SMMU_PKVM``, the hypervisor takes the Arm MMU-500
 translation of a stream through registers: a stream match group picks a
 context bank, and the bank's attributes pick its stages; the tables are
 in memory. The hypervisor takes the global register pages and the last
-context bank of each instance, which it programs as a stage-2 bank
-walking one mirror of the host stage-2 shared by every instance::
+context bank of each instance, or the one below the banks of reserved
+streams (below), which it programs as a stage-2 bank walking one mirror
+of the host stage-2 shared by every instance::
 
-  context bank   0 ... N-2                 N-1
-  owner          host                      hypervisor
-  translation    stage 1, nested on N-1    stage 2, the mirror
+  context bank   0 ... N-R-2               N-R-1                N-R ... N-1
+  owner          host                      hypervisor           secure world
+  translation    stage 1, nested on N-R-1  stage 2, the mirror  firmware's
+
+where R is the number of banks of reserved streams, 0 without them.
 
 Host accesses to GR0 and GR1 are emulated, the other global register
 pages read as zero and ignore writes:
 
-- the host sees one context bank less, stage 1 only, no 16-bit VMIDs and
-  address sizes no wider than the mirror translates;
+- the host sees one context bank less, and none of the groups and banks
+  of reserved streams, stage 1 only, no 16-bit VMIDs and address sizes no
+  wider than the mirror translates;
 - stage-1 context banks are nested on the hypervisor's bank, with its
   VMID;
 - bypass streams translate through the hypervisor's bank;
@@ -207,7 +211,63 @@ DMA isolation on the MMU-500 also needs firmware to:
 - keep the SMMU powered, clocked and its interconnect voted while the
   hypervisor may access it, which for the Adreno SMMU the hypervisor
   cannot check (below);
-- leave every MMU-500 the host can reach available in the device tree.
+- leave every MMU-500 the host can reach available in the device tree;
+- leave the context bank pages of reserved streams readable to the
+  hypervisor, which reads their SCTLR at initialisation and at each
+  programming and block;
+- on the Adreno SMMU, leave the stream match groups of reserved streams
+  writable to the hypervisor, and give their banks 8-bit VMIDs other
+  than 255, which the hypervisor's bank there uses as it cannot read the
+  secure world's VMIDs at initialisation.
+
+Streams of masters that the device tree marks ``iommu-protected`` are
+reserved for the secure world. The hypervisor makes invalid any host
+stream match group that could match a reserved stream, so a reserved
+stream that firmware did not program faults. One that firmware left
+matched by a valid stream match group keeps it: such groups must be the
+top groups of the instance and translate through enabled stage-2
+context banks, possibly shared, that are, counted once each, the top
+banks, and no other group may translate through those or the bank
+below. The hypervisor takes that bank as its own, with the highest 8-bit
+VMID none of the reserved banks uses, hides the kept groups and banks
+from the host and takes their register pages, which must stay readable
+to it. A device tree with marks therefore also works with firmware that
+programs none of them. With sCR0.VMID16EN set at initialisation, the
+CBA2R.VMID16 of each kept bank must equal its CBAR.VMID. pKVM fails to
+initialise if two marks could match one stream on the ID bits the
+instance implements (marks that overlap on all fifteen bits decline
+registration, below), a mark sets ID or mask bits the SMMU does not
+implement, a stream is matched by two groups, a valid group could match
+a reserved stream without matching it exactly, or a kept group or bank
+breaks the rules above. An instance takes up to sixteen reserved
+streams.
+
+The Adreno SMMU loses its registers at each power-off, so what firmware
+programmed there cannot be read at initialisation. Each of its reserved
+streams takes one of its top stream match groups and one of its top
+context banks, hidden from the host, with the hypervisor's bank below
+them. At each programming and each block, also with the GPU still
+powered, the hypervisor makes those groups invalid, and their streams
+fault until the secure world programs them again; the kernel warns for
+each such master. The secure world is expected to program them after
+the host resumed the SMMU, for instance from the GPU's zap shader call,
+and not while sCR0.CLIENTPD reads set. Keeping them across a power-off
+is not supported.
+
+The hypervisor does not restore the secure world's entries. When it
+programs or blocks an instance, it compares the SMR and S2CR of each
+reserved group and the CBAR of its bank with what it read at
+initialisation, and checks that the bank translates (SCTLR.M); it checks
+neither the bank's other registers nor its tables, and only then, not
+continuously. A reserved group that differs is made invalid, and its
+stream faults; if it does not read back invalid, the instance is neither
+programmed nor counted as blocked. Firmware stays responsible for the
+secure tables, for which devices can issue the reserved stream IDs, and
+for any other path to the reserved registers. When the host drives an
+instance, without pKVM or when pKVM leaves it to the host, the host can
+rewrite those entries: nothing enforces the property there, a host that
+drives the IOMMU must not attach a marked master to it, and drivers
+must not offer a secure use case on its streams.
 
 Registration and initialisation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -226,7 +286,10 @@ isolated, and the kernel warns, if:
   (marvell,ap806-smmu-500) MMU-500, or more than eight MMU-500;
 - their register ranges are misaligned or overlap, are smaller than four
   pages, or an Adreno SMMU's context banks do not fit the upper half of
-  its range;
+  its range, or are fewer than its reserved streams plus two;
+- a master marked ``iommu-protected`` lacks a single well-formed
+  "iommus" entry, two marks on one instance can match the same stream
+  ID, or an instance has more than sixteen reserved streams;
 - "kvm-arm.iommu_pgt_mem" is too small for a mirror of the host stage-2.
 
 An MMU-500 node that is not available is neither taken nor reported:
@@ -244,40 +307,44 @@ instance taken at initialisation:
 - has fewer than two context banks, or more than its register range
   holds, or no stream match groups;
 - has a stream that firmware left translating through the bank the
-  hypervisor takes, directly or as the stage 2 of a nested bank, or
-  the secure world owns that bank;
+  hypervisor takes or a bank above it, directly or as the stage 2 of a
+  nested bank, or the secure world owns that bank;
 - does not read back sCR0 and that bank as programmed, or a TLB sync
-  does not complete within 2ms.
+  does not complete within 2ms;
+- fails a check of its reserved streams (above).
 
 If a later instance fails, the ones already taken get back the sCR0,
-stream match groups and bank attributes firmware left, with the shadow
-bank off, before pKVM fails to initialise.
+host stream match groups and bank attributes firmware left, with the
+shadow bank off, before pKVM fails to initialise. Reserved groups stay
+as they are.
 
 Power-gated Adreno SMMU
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-The Adreno SMMU is checked at each programming instead: as above, and
-that its ID1 describes the context banks of the device tree and a
-global register space of half its register range, where the hypervisor
-took its bank page, and that its address sizes cover the mirror. Until
-its first programming, DMA through it is not isolated: in its reset
-state it bypasses, and firmware must hold off its DMA until then, as
-across any power loss the host can cause. An Adreno SMMU whose address
-sizes are narrower than the mirror is never programmed, and stays
-blocked. The kernel counts its context banks from the context
-interrupts of the device tree node, so a node with more of those than
-the SMMU has banks also stays blocked, and on an SoC where the Adreno
-SMMU is the only MMU-500 the mirror covers the CPU's physical address
-size, which a narrower Adreno SMMU does not.
+The Adreno SMMU is checked at each programming instead: as above, except
+that a host group which could match a reserved stream is made invalid
+instead of failing the check, and that its ID1 describes the context
+banks of the device tree and a global register space of half its
+register range, where the hypervisor took its bank page, and that its
+address sizes cover the mirror. Until its first programming, DMA through
+it is not isolated: in its reset state it bypasses, and firmware must
+hold off its DMA until then, as across any power loss the host can
+cause. An Adreno SMMU whose address sizes are narrower than the mirror
+is never programmed, and stays blocked. The kernel counts its context
+banks from the context interrupts of the device tree node, so a node
+with more of those than the SMMU has banks also stays blocked, and on an
+SoC where the Adreno SMMU is the only MMU-500 the mirror covers the
+CPU's physical address size, which a narrower Adreno SMMU does not.
 
 Blocks and state loss
 ^^^^^^^^^^^^^^^^^^^^^
 
 If a check fails, the hypervisor blocks the instance: every host stream
-match group is made invalid and unmatched streams fault. A block is
-silent: it also turns off global fault reporting, so the masters' DMA
-faults without a fault interrupt, and a host fault handler does not
-make the hypervisor try to program the instance for each transaction.
+match group is made invalid, as is a reserved one found changed, or on
+the Adreno SMMU every reserved one, and unmatched streams fault. A block
+is silent: it also turns off global fault reporting, so the masters' DMA
+faults without a fault interrupt, and a host fault handler does not make
+the hypervisor try to program the instance for each transaction.
 Programming an instance turns fault reporting on only once it has
 completed, so a programming that fails and ends in a block reports
 nothing either.

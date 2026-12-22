@@ -23,6 +23,11 @@
 /* NUMSMRG and NUMCB are 8-bit fields */
 #define SMMU_MAX_ENTRIES		256
 #define SMMU_NR_VMIDS			256
+/* Streams of the secure world per instance */
+#define ARM_SMMU_PKVM_MAX_SECURE	16
+/* The bits of an SMR that a stream is matched against, and their mask */
+#define SMMU_SMR_ID			GENMASK(14, 0)
+#define SMMU_SMR_STREAM			((ARM_SMMU_SMR_MASK & ~ARM_SMMU_SMR_VALID) | SMMU_SMR_ID)
 
 /* The instances, filled by the kernel and taken by the hypervisor at init */
 extern size_t kvm_nvhe_sym(kvm_hyp_arm_smmu_pkvm_count);
@@ -34,9 +39,11 @@ extern struct arm_smmu_pkvm_smmu *kvm_nvhe_sym(kvm_hyp_arm_smmu_pkvm_smmus);
 extern struct pkvm_iommu_ops kvm_nvhe_sym(arm_smmu_pkvm_ops);
 
 /*
- * Which stream match groups and context banks belong to whom: the host has
- * the groups and the banks below the shadow bank, the top bank, which
- * translates with the top VMID. The banks below cb_s1 only do stage 2.
+ * Which stream match groups and context banks belong to whom: the secure
+ * world has the top groups and banks that firmware gave its streams, if
+ * any, the hypervisor the bank below them, the shadow bank, which
+ * translates with a VMID the secure world does not use, and the host the
+ * groups and banks below. The banks below cb_s1 only do stage 2.
  */
 struct smmu_layout {
 	u32	smr_host;
@@ -45,6 +52,8 @@ struct smmu_layout {
 	u32	cb_s1;
 	u32	vmid_shadow;
 	u32	shadow_ias;	/* bits the shadow translates */
+	u32	sid_mask;
+	u32	smr_sec;	/* groups of the secure world, above the host's */
 };
 
 /* Pages of registers donated to the hypervisor, at @va there */
@@ -74,6 +83,13 @@ struct arm_smmu_pkvm_smmu {
 	 * keeps it powered: the kernel gives the number of context banks.
 	 */
 	u32			nr_cb;
+	/*
+	 * The streams the device tree reserves for the secure world, SMR
+	 * values without the valid bit and with the masked ID bits clear.
+	 * One that firmware programmed keeps its group (smmu_layout_secure()).
+	 */
+	u32			nr_secure;
+	u32			secure[ARM_SMMU_PKVM_MAX_SECURE];
 
 	/* Register pages taken at init, given back if it fails */
 	struct smmu_mmio	mmio[3];
@@ -81,7 +97,7 @@ struct arm_smmu_pkvm_smmu {
 
 	void __iomem		*gr0;
 	void __iomem		*gr1;
-	void __iomem		*cb;		/* the shadow bank */
+	void __iomem		*cb;		/* the shadow bank, then the secure banks */
 	u32			nr_global;	/* pages of global registers */
 	struct smmu_layout	l;
 	u32			cbar[SMMU_MAX_ENTRIES];	/* as the host wrote them */
@@ -115,6 +131,199 @@ static inline int smmu_layout_init(u32 nr_smr, u32 nr_cb, struct smmu_layout *l)
 	l->cb_host = l->cb_shadow;
 	l->vmid_shadow = SMMU_NR_VMIDS - 1;
 	l->shadow_ias = 48;
+	l->sid_mask = SMMU_SMR_ID;
+	return 0;
+}
+
+/* The SMR.ID bits a stream can set: those above ID0.NUMSIDB do not match */
+static inline u32 smmu_id_sid_mask(u32 id0)
+{
+	u32 bits = FIELD_GET(ARM_SMMU_ID0_NUMSIDB, id0);
+
+	return bits ? GENMASK(bits - 1, 0) : 0;
+}
+
+/* An SMR value with the ID bits its mask covers clear, which may not read back */
+static inline u32 smmu_smr_norm(u32 val)
+{
+	return val & ~FIELD_GET(ARM_SMMU_SMR_MASK, val & SMMU_SMR_STREAM);
+}
+
+/*
+ * The SMR value of a stream from the @nr cells of its "iommus" entry, as
+ * arm_smmu_of_xlate() makes it: the ID, then the mask, or else the SMMU's
+ * stream-match-mask @smm.
+ */
+static inline int smmu_secure_stream(const u32 *args, int nr, u32 smm, u32 *val)
+{
+	u32 mask = nr > 1 ? args[1] : smm;
+
+	if (nr < 1 || nr > 2 || args[0] > FIELD_MAX(SMMU_SMR_ID) ||
+	    mask > FIELD_MAX(SMMU_SMR_ID))
+		return -EINVAL;
+	*val = smmu_smr_norm(FIELD_PREP(ARM_SMMU_SMR_ID, args[0]) |
+			     FIELD_PREP(ARM_SMMU_SMR_MASK, mask));
+	return 0;
+}
+
+/*
+ * Whether a group of the secure world still holds what firmware left: its
+ * SMR, normalised, its S2CR and its bank's CBAR as read at init, and
+ * translation on in the bank. Only those: not the bank's other registers,
+ * nor the tables it walks. A reset leaves them UNKNOWN.
+ */
+static inline bool smmu_secure_kept(u32 smr, u32 s2cr, u32 cbar,
+				    u32 hw_smr, u32 hw_s2cr, u32 hw_cbar, u32 hw_sctlr)
+{
+	return smmu_smr_norm(hw_smr) == smmu_smr_norm(smr) &&
+	       hw_s2cr == s2cr && hw_cbar == cbar && (hw_sctlr & ARM_SMMU_SCTLR_M);
+}
+
+/*
+ * Whether a secure bank keeps its VMID once the hypervisor clears
+ * sCR0.VMID16EN: with it set, the bank's VMID is CBA2R.VMID16.
+ */
+static inline bool smmu_secure_vmid_ok(u32 scr0, u32 cbar, u32 cba2r)
+{
+	return !(scr0 & ARM_SMMU_sCR0_VMID16EN) ||
+	       FIELD_GET(ARM_SMMU_CBA2R_VMID16, cba2r) == FIELD_GET(ARM_SMMU_CBAR_VMID, cbar);
+}
+
+/*
+ * True if any StreamID within @sid_mask matches both SMRs (equal on all
+ * implemented ID bits that neither SMR masks).
+ */
+static inline bool smmu_smr_overlap(u32 a, u32 b, u32 sid_mask)
+{
+	u32 mask = FIELD_GET(ARM_SMMU_SMR_MASK, (a | b) & SMMU_SMR_STREAM);
+
+	return !((a ^ b) & sid_mask & ~mask);
+}
+
+/*
+ * -EINVAL if one of the secure world's streams @sec sets an ID or mask bit
+ * outside @sid_mask, or two of them could match the same stream.
+ */
+static inline int smmu_secure_marks_ok(const u32 *sec, u32 nr_sec, u32 sid_mask)
+{
+	u32 i, j;
+
+	if (!sid_mask)
+		return -EINVAL;
+	for (i = 0; i < nr_sec; i++) {
+		if ((sec[i] & SMMU_SMR_ID & ~sid_mask) ||
+		    (FIELD_GET(ARM_SMMU_SMR_MASK, sec[i]) & ~sid_mask))
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (smmu_smr_overlap(sec[j], sec[i], sid_mask))
+				return -EINVAL;
+	}
+	return 0;
+}
+
+/*
+ * The layout for the secure world's streams @sec, at most
+ * ARM_SMMU_PKVM_MAX_SECURE, from the groups, S2CRs and CBARs firmware left.
+ * A stream matched by one valid group, compared with its mask applied,
+ * keeps it; that group must translate through a stage-2 bank. Those groups
+ * are the top ones, a contiguous suffix, and the distinct banks they use,
+ * which streams may share, are the top banks. The shadow bank is the bank
+ * below them, with the highest 8-bit VMID none of them uses. A stream no
+ * valid group matches keeps no group: it is only kept from the host's
+ * groups (smmu_filter_smr()), so it faults. Streams are compared on the ID
+ * bits of @sid_mask only. -EINVAL if two of them could match the same
+ * stream or one sets an ID or mask bit outside @sid_mask, -EBUSY if a
+ * valid group could match one without matching it exactly, as the
+ * stream's owner is then unknown, or firmware left a kept group otherwise.
+ */
+static inline int smmu_layout_secure(struct smmu_layout *l, u32 nr_smr, u32 nr_cb,
+				     u32 sid_mask, const u32 *sec, u32 nr_sec,
+				     const u32 *smr, const u32 *s2cr, const u32 *cbar)
+{
+	u32 grp[ARM_SMMU_PKVM_MAX_SECURE], cb[ARM_SMMU_PKVM_MAX_SECURE];
+	u32 i, j, g, nr_grp = 0, nr_bank = 0, vmid;
+	int ret;
+
+	ret = smmu_layout_init(nr_smr, nr_cb, l);
+	if (ret || !nr_sec)
+		return ret;
+	if (nr_sec > ARM_SMMU_PKVM_MAX_SECURE)
+		return -ENOSPC;
+	ret = smmu_secure_marks_ok(sec, nr_sec, sid_mask);
+	if (ret)
+		return ret;
+	l->sid_mask = sid_mask;
+
+	for (i = 0; i < nr_sec; i++) {
+		u32 found = nr_smr;
+
+		for (g = 0; g < nr_smr; g++) {
+			if (!(smr[g] & ARM_SMMU_SMR_VALID) ||
+			    !smmu_smr_overlap(smr[g], sec[i], sid_mask))
+				continue;
+			if (smmu_smr_norm(smr[g]) != (ARM_SMMU_SMR_VALID | smmu_smr_norm(sec[i])) ||
+			    found != nr_smr)
+				return -EBUSY;
+			found = g;
+		}
+		if (found == nr_smr)
+			continue;
+		if (FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr[found]) != S2CR_TYPE_TRANS)
+			return -EBUSY;
+		cb[nr_grp] = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr[found]);
+		if (cb[nr_grp] >= nr_cb ||
+		    FIELD_GET(ARM_SMMU_CBAR_TYPE, cbar[cb[nr_grp]]) != CBAR_TYPE_S2_TRANS)
+			return -EBUSY;
+		for (j = 0; j < nr_grp && cb[j] != cb[nr_grp]; j++)
+			;
+		if (j == nr_grp)
+			nr_bank++;
+		grp[nr_grp++] = found;
+	}
+	if (!nr_grp)
+		return 0;
+	if (nr_grp >= nr_smr || nr_cb < nr_bank + 2)
+		return -ENOSPC;
+	for (i = 0; i < nr_grp; i++)
+		if (grp[i] < nr_smr - nr_grp || cb[i] < nr_cb - nr_bank)
+			return -EBUSY;
+
+	for (vmid = SMMU_NR_VMIDS - 1; vmid; vmid--) {
+		for (i = 0; i < nr_grp; i++)
+			if (FIELD_GET(ARM_SMMU_CBAR_VMID, cbar[cb[i]]) == vmid)
+				break;
+		if (i == nr_grp)
+			break;
+	}
+
+	l->smr_host = nr_smr - nr_grp;
+	l->smr_sec = nr_grp;
+	l->cb_shadow = nr_cb - nr_bank - 1;
+	l->cb_host = l->cb_shadow;
+	l->vmid_shadow = vmid;
+	return 0;
+}
+
+/*
+ * The layout of a power-gated instance with @nr_sec secure streams. What
+ * firmware programmed for them is lost at each power-off and cannot be
+ * read at init, so each keeps one of the top groups and one of the top
+ * banks, which the host never sees; the shadow bank is below them.
+ */
+static inline int smmu_layout_gated(struct smmu_layout *l, u32 nr_smr, u32 nr_cb,
+				    u32 nr_sec)
+{
+	int ret;
+
+	ret = smmu_layout_init(nr_smr, nr_cb, l);
+	if (ret || !nr_sec)
+		return ret;
+	if (nr_sec > ARM_SMMU_PKVM_MAX_SECURE || nr_sec >= nr_smr ||
+	    nr_cb < nr_sec + 2)
+		return -ENOSPC;
+	l->smr_host = nr_smr - nr_sec;
+	l->cb_shadow = nr_cb - nr_sec - 1;
+	l->cb_host = l->cb_shadow;
 	return 0;
 }
 
@@ -261,6 +470,25 @@ static inline u32 smmu_filter_cbar(const struct smmu_layout *l, u32 val)
 	       FIELD_PREP(ARM_SMMU_CBAR_TYPE, type) |
 	       FIELD_PREP(ARM_SMMU_CBAR_S2CBNDX, s2cb) |
 	       FIELD_PREP(ARM_SMMU_CBAR_VMID, l->vmid_shadow);
+}
+
+/*
+ * The SMR the hardware gets for a host SMR, at each host write and each
+ * take: one that could match a stream of the secure world is invalid, so
+ * the host can neither take that stream to its own bank nor make it match
+ * two groups. A host read gives the hardware value; the copy replayed at
+ * a take keeps what the host wrote.
+ */
+static inline u32 smmu_filter_smr(const u32 *sec, u32 nr_sec, u32 sid_mask, u32 val)
+{
+	u32 i;
+
+	if (!(val & ARM_SMMU_SMR_VALID))
+		return val;
+	for (i = 0; i < nr_sec; i++)
+		if (smmu_smr_overlap(val, sec[i], sid_mask))
+			return val & ~ARM_SMMU_SMR_VALID;
+	return val;
 }
 
 /*
@@ -416,7 +644,8 @@ static inline void smmu_shadow_bits(u32 id2, unsigned int *ias, unsigned int *oa
 /*
  * The instances the kernel described: page aligned, room for the two
  * global register pages and at least two banks, none overlapping another.
- * The banks of a power-gated instance fit the upper half of its space.
+ * The banks of a power-gated instance fit the upper half of its space, with
+ * one for each of its secure streams and two more.
  */
 static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 				       size_t nr, u64 page)
@@ -431,9 +660,14 @@ static inline int smmu_check_instances(const struct arm_smmu_pkvm_smmu *smmus,
 		if (!a->base || ((a->base | a->size) & (page - 1)) ||
 		    a->size < 4 * page || a->base + a->size < a->base)
 			return -EINVAL;
+		if (a->nr_secure > ARM_SMMU_PKVM_MAX_SECURE)
+			return -EINVAL;
+		for (j = 0; j < a->nr_secure; j++)
+			if (a->secure[j] & ~SMMU_SMR_STREAM)
+				return -EINVAL;
 		if (smmu_power_gated(a) &&
 		    (((a->size / 2) & (page - 1)) ||
-		     a->nr_cb < 2 || a->nr_cb > SMMU_MAX_ENTRIES ||
+		     a->nr_cb < a->nr_secure + 2 || a->nr_cb > SMMU_MAX_ENTRIES ||
 		     (u64)a->nr_cb * page > a->size / 2))
 			return -EINVAL;
 		for (j = 0; j < i; j++) {

@@ -467,6 +467,12 @@ struct arm_smmu_impl {
 };
 
 #ifdef CONFIG_ARM_SMMU_PKVM
+#if IS_ENABLED(CONFIG_KUNIT)
+struct device_node;
+struct of_phandle_args;
+int arm_smmu_pkvm_secure_entry(struct device_node *m, struct device_node *np,
+			       struct of_phandle_args *args);
+#endif
 bool arm_smmu_pkvm_may_probe(phys_addr_t base);
 bool arm_smmu_pkvm_owns(phys_addr_t base);
 #else
