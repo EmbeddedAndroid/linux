@@ -98,12 +98,15 @@ config ARM_SMMU_PKVM_KUNIT_TEST
 	tristate "KUnit tests for the pKVM MMU-500 driver" if !KUNIT_ALL_TESTS
 	depends on ARM_SMMU_PKVM && KUNIT
 	default KUNIT_ALL_TESTS
+	select DTC
 	help
 	  Enable this option to unit-test the pure rules of the pKVM
 	  MMU-500 driver, without MMIO: what the host reads and writes of
 	  the global registers, the layout of context banks, the checks of
-	  the instance descriptions and the state decisions for a
-	  power-gated instance.
+	  the instance descriptions, the state decisions for a power-gated
+	  instance and the reservation of secure streams. The parsing of
+	  iommu-protected marks runs on a device tree overlay and is skipped
+	  without OF_OVERLAY, which the .kunitconfig enables.
 
 	  If unsure, say N.
 endif

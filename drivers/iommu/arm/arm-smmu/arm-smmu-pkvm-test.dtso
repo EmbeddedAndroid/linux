@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Masters marked iommu-protected for the pKVM MMU-500 KUnit tests: well
+ * formed on this SMMU, disabled, on another IOMMU, and malformed.
+ */
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	kunit-arm-smmu-pkvm {
+		smmu_a: iommu-a {
+			#iommu-cells = <2>;
+		};
+
+		smmu_b: iommu-b {
+			#iommu-cells = <1>;
+		};
+
+		no_cells: iommu-no-cells {
+		};
+
+		ours {
+			iommus = <&smmu_a 0x1944 0x0>;
+			iommu-protected;
+		};
+
+		disabled {
+			iommus = <&smmu_a 0x1941 0x4>;
+			iommu-protected;
+			status = "disabled";
+		};
+
+		other {
+			iommus = <&smmu_b 0x10>;
+			iommu-protected;
+		};
+
+		missing {
+			iommu-protected;
+		};
+
+		two {
+			iommus = <&smmu_a 0x1943 0x0>, <&smmu_a 0x1945 0x0>;
+			iommu-protected;
+		};
+
+		two-other {
+			iommus = <&smmu_b 0x1>, <&smmu_b 0x2>;
+			iommu-protected;
+		};
+
+		no-cells {
+			iommus = <&no_cells>;
+			iommu-protected;
+		};
+
+		short {
+			iommus = <&smmu_a 0x10>;
+			iommu-protected;
+		};
+
+		null-phandle {
+			iommus = <0>;
+			iommu-protected;
+		};
+	};
+};

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit tests for the register rules of the pKVM MMU-500 driver.
+ * KUnit tests for the pKVM MMU-500 driver: its register rules, and the
+ * parsing of iommu-protected marks on a device tree overlay.
  *
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/of.h>
+
+#include <kunit/of.h>
 #include <kunit/test.h>
 
 #include "pkvm/arm-smmu-hyp.h"
@@ -517,6 +521,496 @@ static void arm_smmu_pkvm_test_gated_id(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, smmu_gated_id_ok(id1, SZ_512K, 25, SZ_4K));
 }
 
+/* The Eliza apps SMMU, 192 groups and 112 banks */
+#define ELIZA_NR_SMR	192
+#define ELIZA_NR_CB	112
+
+struct smmu_image {
+	u32 smr[SMMU_MAX_ENTRIES];
+	u32 s2cr[SMMU_MAX_ENTRIES];
+	u32 cbar[SMMU_MAX_ENTRIES];
+	u32 sec[ARM_SMMU_PKVM_MAX_SECURE];
+};
+
+/*
+ * Example with four firmware streams: groups 188 to 191, banks 108 to 111,
+ * VMIDs 0xf0 to 0xf3.
+ */
+static struct smmu_image *smmu_eliza_image(struct kunit *test)
+{
+	static const u32 sec[] = { 0x801, 0x41941, 0x1944, 0x1943 };
+	struct smmu_image *im;
+	u32 i;
+
+	im = kunit_kzalloc(test, sizeof(*im), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, im);
+	for (i = 0; i < ARRAY_SIZE(sec); i++) {
+		im->sec[i] = sec[i];
+		im->smr[188 + i] = ARM_SMMU_SMR_VALID | sec[i];
+		im->s2cr[188 + i] = S2CR(S2CR_TYPE_TRANS, 108 + i);
+		im->cbar[108 + i] = CBAR(CBAR_TYPE_S2_TRANS, 0xf0 + i);
+	}
+	/* A bootloader stream on a host bank */
+	im->smr[0] = SMR(0x800);
+	im->s2cr[0] = S2CR(S2CR_TYPE_TRANS, 3);
+	return im;
+}
+
+static int smmu_eliza_layout(struct smmu_image *im, u32 nr_sec, struct smmu_layout *l)
+{
+	return smmu_layout_secure(l, ELIZA_NR_SMR, ELIZA_NR_CB, SMMU_SMR_ID, im->sec,
+				  nr_sec, im->smr, im->s2cr, im->cbar);
+}
+
+static void arm_smmu_pkvm_test_secure_layout(struct kunit *test)
+{
+	struct smmu_image *im = smmu_eliza_image(test);
+	struct smmu_layout l;
+
+	/* Without the secure streams the shadow bank would be one of theirs */
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 0, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 111);
+	KUNIT_EXPECT_TRUE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 188);
+	KUNIT_EXPECT_EQ(test, l.smr_sec, 4);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 107);
+	KUNIT_EXPECT_EQ(test, l.cb_host, 107);
+	KUNIT_EXPECT_EQ(test, l.vmid_shadow, 255);
+	KUNIT_EXPECT_FALSE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+
+	/* A host group on a secure bank */
+	im->smr[1] = SMR(0x1940);
+	im->s2cr[1] = S2CR(S2CR_TYPE_TRANS, 110);
+	KUNIT_EXPECT_TRUE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+	im->s2cr[1] = S2CR(S2CR_TYPE_TRANS, 107);
+	KUNIT_EXPECT_TRUE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+	/* A host stage-1 bank nested on a secure bank */
+	im->s2cr[1] = S2CR(S2CR_TYPE_TRANS, 3);
+	im->cbar[3] = CBAR(CBAR_TYPE_S1_TRANS_S2_TRANS, 0) |
+		      FIELD_PREP(ARM_SMMU_CBAR_S2CBNDX, 110);
+	KUNIT_EXPECT_TRUE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+}
+
+static void arm_smmu_pkvm_test_secure_unprogrammed(struct kunit *test)
+{
+	struct smmu_image *im = smmu_eliza_image(test);
+	struct smmu_layout l;
+	u32 i;
+
+	/* The top three streams programmed, 0x801 not: it keeps no group */
+	im->smr[188] = 0;
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 189);
+	KUNIT_EXPECT_EQ(test, l.smr_sec, 3);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 108);
+	/* It still faults: no host group may match it */
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(im->sec, 4, l.sid_mask, SMR(0x801)), 0x801);
+
+	/* Firmware without protected streams: the layout of no reservation */
+	for (i = 0; i < 4; i++)
+		im->smr[188 + i] = 0;
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, ELIZA_NR_SMR);
+	KUNIT_EXPECT_EQ(test, l.smr_sec, 0);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, ELIZA_NR_CB - 1);
+	KUNIT_EXPECT_FALSE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+}
+
+static void arm_smmu_pkvm_test_secure_shared(struct kunit *test)
+{
+	struct smmu_image *im = smmu_eliza_image(test);
+	struct smmu_layout l;
+	u32 i, g, cb;
+
+	/* Two streams on one bank: three banks, the shadow below them */
+	im->s2cr[191] = S2CR(S2CR_TYPE_TRANS, 110);
+	im->s2cr[190] = S2CR(S2CR_TYPE_TRANS, 109);
+	im->s2cr[189] = S2CR(S2CR_TYPE_TRANS, 109);
+	im->s2cr[188] = S2CR(S2CR_TYPE_TRANS, 111);
+	im->cbar[108] = 0;
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 188);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 108);
+
+	/* A secure VMID that is the top one */
+	im->cbar[110] = CBAR(CBAR_TYPE_S2_TRANS, 255);
+	im->cbar[111] = CBAR(CBAR_TYPE_S2_TRANS, 254);
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.vmid_shadow, 253);
+
+	/* The most streams, one bank each, on VMIDs 240 to 255 */
+	im = kunit_kzalloc(test, sizeof(*im), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, im);
+	for (i = 0; i < ARM_SMMU_PKVM_MAX_SECURE; i++) {
+		g = ELIZA_NR_SMR - ARM_SMMU_PKVM_MAX_SECURE + i;
+		cb = ELIZA_NR_CB - ARM_SMMU_PKVM_MAX_SECURE + i;
+		im->sec[i] = 0x100 + i;
+		im->smr[g] = ARM_SMMU_SMR_VALID | im->sec[i];
+		im->s2cr[g] = S2CR(S2CR_TYPE_TRANS, cb);
+		im->cbar[cb] = CBAR(CBAR_TYPE_S2_TRANS, 240 + i);
+	}
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, ARM_SMMU_PKVM_MAX_SECURE, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, ELIZA_NR_SMR - ARM_SMMU_PKVM_MAX_SECURE);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, ELIZA_NR_CB - ARM_SMMU_PKVM_MAX_SECURE - 1);
+	KUNIT_EXPECT_EQ(test, l.vmid_shadow, 239);
+}
+
+static void arm_smmu_pkvm_test_secure_refused(struct kunit *test)
+{
+	struct smmu_image *im;
+	struct smmu_layout l;
+	u32 i;
+
+	/* Not the top groups */
+	im = smmu_eliza_image(test);
+	im->smr[187] = im->smr[191];
+	im->s2cr[187] = im->s2cr[191];
+	im->smr[191] = 0;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+
+	/* Not the top banks */
+	im = smmu_eliza_image(test);
+	im->s2cr[191] = S2CR(S2CR_TYPE_TRANS, 105);
+	im->cbar[105] = im->cbar[111];
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+
+	/* Bypass, fault, a bank that does stage 1, a bank out of range */
+	im = smmu_eliza_image(test);
+	im->s2cr[189] = S2CR(S2CR_TYPE_BYPASS, 109);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->s2cr[189] = S2CR(S2CR_TYPE_FAULT, 109);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->s2cr[189] = S2CR(S2CR_TYPE_TRANS, 109);
+	im->cbar[109] = CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 0xf1);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->cbar[109] = CBAR(CBAR_TYPE_S1_TRANS_S2_TRANS, 0xf1);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->cbar[109] = CBAR(CBAR_TYPE_S1_TRANS_S2_FAULT, 0xf1);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->cbar[109] = CBAR(CBAR_TYPE_S2_TRANS, 0xf1);
+	im->s2cr[189] = S2CR(S2CR_TYPE_TRANS, 200);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+
+	/*
+	 * A stream not programmed (invalid, or with another mask) below kept
+	 * groups, which the top groups then are not, or programmed twice
+	 */
+	im = smmu_eliza_image(test);
+	im->smr[190] &= ~ARM_SMMU_SMR_VALID;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->smr[190] = ARM_SMMU_SMR_VALID | 0x41944;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	im->smr[190] = ARM_SMMU_SMR_VALID | 0x1944;
+	im->smr[5] = im->smr[190];
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+
+	/* The same stream declared twice */
+	im = smmu_eliza_image(test);
+	im->sec[3] = im->sec[2];
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EINVAL);
+	/* Two declared streams one stream could match, each on its own group */
+	im = smmu_eliza_image(test);
+	im->sec[3] = 0x1945;
+	im->smr[191] = ARM_SMMU_SMR_VALID | 0x1945;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EINVAL);
+	im->sec[3] = 0x61940;
+	im->smr[191] = ARM_SMMU_SMR_VALID | 0x61940;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EINVAL);
+
+	/* A host group that could match a stream without matching it exactly */
+	im = smmu_eliza_image(test);
+	im->smr[5] = SMR(0x800) | FIELD_PREP(ARM_SMMU_SMR_MASK, 0x1);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+	/* Not on the ID bits the SMMU implements */
+	im->smr[5] = SMR(0x800 | BIT(14)) | FIELD_PREP(ARM_SMMU_SMR_MASK, 0x1);
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, ELIZA_NR_SMR, ELIZA_NR_CB,
+						 GENMASK(13, 0), im->sec, 4, im->smr,
+						 im->s2cr, im->cbar), -EBUSY);
+	im->smr[5] &= ~ARM_SMMU_SMR_VALID;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+
+	/* As many marks as groups: none programmed needs none */
+	im = smmu_eliza_image(test);
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, 4, ELIZA_NR_CB, SMMU_SMR_ID, im->sec, 4,
+						 im->smr, im->s2cr, im->cbar), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_sec, 0);
+	/* No group left to the host */
+	for (i = 0; i < 4; i++) {
+		im->smr[i] = im->smr[188 + i];
+		im->s2cr[i] = im->s2cr[188 + i];
+	}
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, 4, ELIZA_NR_CB, SMMU_SMR_ID, im->sec, 4,
+						 im->smr, im->s2cr, im->cbar), -ENOSPC);
+	im = smmu_eliza_image(test);
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, ARM_SMMU_PKVM_MAX_SECURE + 1, &l),
+			-ENOSPC);
+	/* Four secure banks of five leave none to the host */
+	for (i = 0; i < 4; i++) {
+		im->s2cr[188 + i] = S2CR(S2CR_TYPE_TRANS, 1 + i);
+		im->cbar[1 + i] = CBAR(CBAR_TYPE_S2_TRANS, 0xf0 + i);
+	}
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, ELIZA_NR_SMR, 5, SMMU_SMR_ID, im->sec, 4,
+						 im->smr, im->s2cr, im->cbar), -ENOSPC);
+	/* A stream ID wider than ID0.NUMSIDB, and no stream ID bits at all */
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, ELIZA_NR_SMR, ELIZA_NR_CB, GENMASK(11, 0),
+						 im->sec, 4, im->smr, im->s2cr, im->cbar),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, ELIZA_NR_SMR, ELIZA_NR_CB, 0,
+						 im->sec, 4, im->smr, im->s2cr, im->cbar),
+			-EINVAL);
+	/* A mask bit wider than ID0.NUMSIDB */
+	im = smmu_eliza_image(test);
+	im->sec[0] = 0x801 | FIELD_PREP(ARM_SMMU_SMR_MASK, 0x2000);
+	KUNIT_EXPECT_EQ(test, smmu_layout_secure(&l, ELIZA_NR_SMR, ELIZA_NR_CB, GENMASK(12, 0),
+						 im->sec, 4, im->smr, im->s2cr, im->cbar),
+			-EINVAL);
+}
+
+static void arm_smmu_pkvm_test_secure_masked_id(struct kunit *test)
+{
+	struct smmu_image *im = smmu_eliza_image(test);
+	struct smmu_layout l;
+
+	/* ID bit 2 is under the mask: kept by the hardware, not in the DT */
+	im->smr[189] = ARM_SMMU_SMR_VALID | 0x41945;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+	/* And the other way round */
+	im->smr[189] = ARM_SMMU_SMR_VALID | 0x41941;
+	im->sec[1] = 0x41945;
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), 0);
+}
+
+static void arm_smmu_pkvm_test_secure_stream(struct kunit *test)
+{
+	const u32 two[] = { 0x1941, 0x4 }, big[] = { 0x8000, 0 }, wide[] = { 0x1941, 0x8000 };
+	u32 v;
+
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(two, 2, 0x7f, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x41941);
+	/* One cell: the SMMU's stream-match-mask */
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(two, 1, 0x400, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x4001941);
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(two, 1, 0, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x1941);
+	/* The masked ID bits are dropped */
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream((const u32 []){ 0x1945, 0x4 }, 2, 0, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x41941);
+
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(two, 0, 0, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(two, 3, 0, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(big, 2, 0, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(wide, 2, 0, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, smmu_secure_stream(two, 1, 0x8000, &v), -EINVAL);
+}
+
+static void arm_smmu_pkvm_test_secure_kept(struct kunit *test)
+{
+	u32 smr = ARM_SMMU_SMR_VALID | 0x41941, s2cr = S2CR(S2CR_TYPE_TRANS, 108);
+	u32 cbar = CBAR(CBAR_TYPE_S2_TRANS, 0xf0), sctlr = ARM_SMMU_SCTLR_M;
+
+	KUNIT_EXPECT_TRUE(test, smmu_secure_kept(smr, s2cr, cbar, smr, s2cr, cbar, sctlr));
+	KUNIT_EXPECT_TRUE(test, smmu_secure_kept(smr, s2cr, cbar, smr | 0x4, s2cr, cbar,
+						 sctlr | ARM_SMMU_SCTLR_CFIE));
+	/* What a reset may leave */
+	KUNIT_EXPECT_FALSE(test, smmu_secure_kept(smr, s2cr, cbar, 0, s2cr, cbar, sctlr));
+	KUNIT_EXPECT_FALSE(test, smmu_secure_kept(smr, s2cr, cbar, ARM_SMMU_SMR_VALID | 0x7fff0000,
+						  s2cr, cbar, sctlr));
+	KUNIT_EXPECT_FALSE(test, smmu_secure_kept(smr, s2cr, cbar, smr,
+						  S2CR(S2CR_TYPE_BYPASS, 0), cbar, sctlr));
+	KUNIT_EXPECT_FALSE(test, smmu_secure_kept(smr, s2cr, cbar, smr, s2cr,
+						  CBAR(CBAR_TYPE_S1_TRANS_S2_BYPASS, 0), sctlr));
+	KUNIT_EXPECT_FALSE(test, smmu_secure_kept(smr, s2cr, cbar, smr, s2cr, cbar, 0));
+
+	/* Clearing sCR0.VMID16EN moves a bank whose CBA2R.VMID16 differs */
+	KUNIT_EXPECT_TRUE(test, smmu_secure_vmid_ok(0, cbar, 0x1));
+	KUNIT_EXPECT_TRUE(test, smmu_secure_vmid_ok(ARM_SMMU_sCR0_VMID16EN, cbar, 0xf00001));
+	KUNIT_EXPECT_FALSE(test, smmu_secure_vmid_ok(ARM_SMMU_sCR0_VMID16EN, cbar, 0x1));
+	KUNIT_EXPECT_FALSE(test, smmu_secure_vmid_ok(ARM_SMMU_sCR0_VMID16EN, cbar, 0x1f00001));
+}
+
+static void arm_smmu_pkvm_test_secure_smr(struct kunit *test)
+{
+	static const u32 sec[] = { 0x801, 0x41941 };
+
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x800)), SMR(0x800));
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x801)), 0x801);
+	/* The host's mask or the secure world's makes them overlap */
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x800) | 0x10000), 0x10800);
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x1945)), 0x1945);
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x1940)), SMR(0x1940));
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x1900) | 0x7f0000),
+			0x7f1900);
+	/* Bit 15 is not matched */
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x8801)), 0x8801);
+	/* ID bits above ID0.NUMSIDB are not compared: with 12, 0x1801 is 0x801 */
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, SMR(0x1801)), SMR(0x1801));
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, GENMASK(11, 0), SMR(0x1801)), 0x1801);
+	KUNIT_EXPECT_EQ(test, smmu_id_sid_mask(FIELD_PREP(ARM_SMMU_ID0_NUMSIDB, 15)), SMMU_SMR_ID);
+	KUNIT_EXPECT_EQ(test, smmu_id_sid_mask(FIELD_PREP(ARM_SMMU_ID0_NUMSIDB, 12)), 0xfff);
+	KUNIT_EXPECT_EQ(test, smmu_id_sid_mask(0), 0);
+	/* Invalid stays invalid, no secure stream changes nothing */
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 2, SMMU_SMR_ID, 0x801), 0x801);
+	KUNIT_EXPECT_EQ(test, smmu_filter_smr(sec, 0, SMMU_SMR_ID, SMR(0x801)), SMR(0x801));
+}
+
+static void arm_smmu_pkvm_test_secure_instances(struct kunit *test)
+{
+	struct arm_smmu_pkvm_smmu *s;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->base = 0x15000000;
+	s->size = SZ_1M;
+	s->nr_secure = 1;
+	s->secure[0] = 0x41941;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+	s->secure[0] = SMR(0x1941);
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->secure[0] = 0x9941;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->secure[0] = 0x41941;
+	s->nr_secure = ARM_SMMU_PKVM_MAX_SECURE + 1;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+
+	/* The Eliza GPU SMMU with its protected stream 2 */
+	s->nr_secure = 1;
+	s->secure[0] = 0x2;
+	s->base = 0x3da0000;
+	s->size = SZ_256K;
+	s->nr_cb = 25;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+	s->nr_cb = 2;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), -EINVAL);
+	s->nr_secure = 0;
+	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 1, SZ_4K), 0);
+}
+
+/*
+ * A power-gated instance keeps one top group and one top bank per secure
+ * stream, whatever it holds, with the shadow below.
+ */
+static void arm_smmu_pkvm_test_secure_gated(struct kunit *test)
+{
+	struct smmu_layout l;
+	u32 sec[2] = { 0x2, 0x3 };
+
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 32, 25, 0), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 32);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 24);
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 32, 25, 1), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 31);
+	KUNIT_EXPECT_EQ(test, l.smr_sec, 0);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 23);
+	KUNIT_EXPECT_EQ(test, l.cb_host, 23);
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 32, 25, 2), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 30);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 22);
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 32, 3, 1), 0);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 1);
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 32, 2, 1), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 1, 25, 1), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, smmu_layout_gated(&l, 32, 25, ARM_SMMU_PKVM_MAX_SECURE + 1),
+			-ENOSPC);
+
+	/* The marks themselves, on the ID bits the instance implements */
+	KUNIT_EXPECT_EQ(test, smmu_secure_marks_ok(sec, 2, GENMASK(9, 0)), 0);
+	KUNIT_EXPECT_EQ(test, smmu_secure_marks_ok(sec, 2, 0), -EINVAL);
+	sec[1] = 0x402;
+	KUNIT_EXPECT_EQ(test, smmu_secure_marks_ok(sec, 2, GENMASK(9, 0)), -EINVAL);
+	sec[1] = FIELD_PREP(ARM_SMMU_SMR_MASK, 0x1) | 0x3;
+	KUNIT_EXPECT_EQ(test, smmu_secure_marks_ok(sec, 2, GENMASK(9, 0)), -EINVAL);
+	sec[1] = FIELD_PREP(ARM_SMMU_SMR_MASK, 0x400) | 0x3;
+	KUNIT_EXPECT_EQ(test, smmu_secure_marks_ok(sec, 2, GENMASK(9, 0)), -EINVAL);
+}
+
+/*
+ * Five firmware streams as OP-TEE parks them on the Eliza apps SMMU:
+ * groups 187 to 191, banks 107 to 111, VMIDs 0xf0 to 0xf4. The host keeps
+ * 187 groups and 106 banks, the shadow is bank 106. The stream IDs are
+ * examples.
+ */
+static void arm_smmu_pkvm_test_secure_five(struct kunit *test)
+{
+	static const u32 sec[] = { 0x801, 0x41941, 0x1944, 0x1943, 0x1002 };
+	struct smmu_image *im = smmu_eliza_image(test);
+	struct smmu_layout l;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(sec); i++) {
+		im->sec[i] = sec[i];
+		im->smr[187 + i] = ARM_SMMU_SMR_VALID | sec[i];
+		im->s2cr[187 + i] = S2CR(S2CR_TYPE_TRANS, 107 + i);
+		im->cbar[107 + i] = CBAR(CBAR_TYPE_S2_TRANS, 0xf0 + i);
+	}
+	KUNIT_ASSERT_EQ(test, smmu_eliza_layout(im, 5, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.smr_host, 187);
+	KUNIT_EXPECT_EQ(test, l.cb_host, 106);
+	KUNIT_EXPECT_EQ(test, l.cb_shadow, 106);
+	KUNIT_EXPECT_EQ(test, l.vmid_shadow, 255);
+	KUNIT_EXPECT_FALSE(test, smmu_boot_uses_shadow(&l, im->smr, im->s2cr, im->cbar));
+
+	/* With one declaration missing, group 187 is not among the top four */
+	KUNIT_EXPECT_EQ(test, smmu_eliza_layout(im, 4, &l), -EBUSY);
+}
+
+static struct device_node *smmu_test_node(struct kunit *test, const char *name)
+{
+	struct device_node *np;
+	char path[64];
+
+	snprintf(path, sizeof(path), "/kunit-arm-smmu-pkvm/%s", name);
+	np = of_find_node_by_path(path);
+	KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", path);
+	of_node_put_kunit(test, np);
+	return np;
+}
+
+/*
+ * The "iommus" entry of masters marked iommu-protected: this SMMU's, the
+ * node's status not mattering, another IOMMU's, and malformed ones, which
+ * are refused whatever IOMMU they name.
+ */
+static void arm_smmu_pkvm_test_secure_dt(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		int ret;
+		u32 smr;
+	} cases[] = {
+		{ "ours",	1, 0x1944 },
+		{ "disabled",	1, 0x41941 },
+		{ "other",	0 },
+		{ "missing",	-EINVAL },
+		{ "two",	-EINVAL },
+		{ "two-other",	-EINVAL },
+		{ "no-cells",	-EINVAL },
+		{ "short",	-EINVAL },
+		{ "null-phandle", -EINVAL },
+	};
+	struct of_phandle_args args;
+	struct device_node *smmu;
+	u32 i, val;
+	int ret;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, arm_smmu_pkvm_test), 0);
+	smmu = smmu_test_node(test, "iommu-a");
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		args.np = smmu;
+		ret = arm_smmu_pkvm_secure_entry(smmu_test_node(test, cases[i].name),
+						 smmu, &args);
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].ret, "%s", cases[i].name);
+		if (ret >= 0)
+			KUNIT_EXPECT_NULL(test, args.np);
+		if (ret != 1 || cases[i].ret != 1)
+			continue;
+		KUNIT_EXPECT_EQ(test, smmu_secure_stream(args.args, args.args_count, 0, &val), 0);
+		KUNIT_EXPECT_EQ_MSG(test, val, cases[i].smr, "%s", cases[i].name);
+	}
+}
+
 static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_layout),
 	KUNIT_CASE(arm_smmu_pkvm_test_boot_shadow),
@@ -537,6 +1031,18 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_parked),
 	KUNIT_CASE(arm_smmu_pkvm_test_block_held),
 	KUNIT_CASE(arm_smmu_pkvm_test_gated_id),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_layout),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_five),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_dt),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_unprogrammed),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_shared),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_refused),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_masked_id),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_stream),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_kept),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_smr),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_instances),
+	KUNIT_CASE(arm_smmu_pkvm_test_secure_gated),
 	{}
 };
 
@@ -549,3 +1055,4 @@ kunit_test_suite(arm_smmu_pkvm_test_suite);
 
 MODULE_DESCRIPTION("KUnit tests for the pKVM MMU-500 driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
