@@ -420,6 +420,31 @@ static void arm_smmu_pkvm_test_instances(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, smmu_check_instances(s, 2, SZ_4K), -EINVAL);
 }
 
+static void arm_smmu_pkvm_test_block_held(struct kunit *test)
+{
+	u32 blocks = ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG;
+
+	KUNIT_EXPECT_TRUE(test, smmu_block_held(0, 25, 0, blocks));
+	/* An SMMU that does not answer */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, 0));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(-ETIMEDOUT, 25, 0, blocks));
+	/* No stream match registers to block with */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 0, 0, blocks));
+	/* A group still matches */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, ARM_SMMU_SMR_VALID, blocks));
+	/* Reset: translation off, or unmatched streams bypass */
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, blocks | ARM_SMMU_sCR0_CLIENTPD));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_SMCFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ARM_SMMU_sCR0_USFCFG));
+	KUNIT_EXPECT_FALSE(test, smmu_block_held(0, 25, 0, ~0U));
+
+	/* Stream indexing: no group to block with */
+	KUNIT_EXPECT_EQ(test, smmu_block_groups(ARM_SMMU_ID0_SMS |
+						FIELD_PREP(ARM_SMMU_ID0_NUMSMRG, 25)), 25);
+	KUNIT_EXPECT_EQ(test, smmu_block_groups(FIELD_PREP(ARM_SMMU_ID0_NUMSMRG, 25)), 0);
+}
+
 static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_layout),
 	KUNIT_CASE(arm_smmu_pkvm_test_boot_shadow),
@@ -434,6 +459,7 @@ static struct kunit_case arm_smmu_pkvm_test_cases[] = {
 	KUNIT_CASE(arm_smmu_pkvm_test_id_ok),
 	KUNIT_CASE(arm_smmu_pkvm_test_shadow_bits),
 	KUNIT_CASE(arm_smmu_pkvm_test_instances),
+	KUNIT_CASE(arm_smmu_pkvm_test_block_held),
 	{}
 };
 

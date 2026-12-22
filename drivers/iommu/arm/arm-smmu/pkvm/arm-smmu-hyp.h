@@ -54,6 +54,12 @@ struct smmu_mmio {
 	unsigned long	va;
 };
 
+/* What a shadow change does to an instance */
+enum smmu_flush_act {
+	SMMU_FLUSH_NONE,	/* a block holds */
+	SMMU_FLUSH_INVAL,	/* invalidate, and block if that fails */
+};
+
 /*
  * One MMU-500 that the hypervisor takes. The kernel fills in the first
  * fields in an array that the hypervisor takes at init; the rest belongs
@@ -77,6 +83,8 @@ struct arm_smmu_pkvm_smmu {
 	u32			smr[SMMU_MAX_ENTRIES];
 	u32			scr0;		/* as the host wrote it */
 	bool			armed;		/* fully programmed, and so far intact */
+	bool			held;		/* blocked, which the SMMU took */
+	enum smmu_flush_act	flush;		/* in smmu_tlb_inv_shadow() */
 };
 
 static inline int smmu_layout_init(u32 nr_smr, u32 nr_cb, struct smmu_layout *l)
@@ -281,6 +289,9 @@ static inline u32 smmu_filter_scr0(u32 val)
 	return (val & SMMU_SCR0_HOST) | ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG;
 }
 
+#define SMMU_SCR0_REPORT	(ARM_SMMU_sCR0_GFRE | ARM_SMMU_sCR0_GFIE |	\
+				 ARM_SMMU_sCR0_GCFGFRE | ARM_SMMU_sCR0_GCFGFIE)
+
 /*
  * The other GR0 registers the host may write unfiltered, those arm-smmu
  * writes: the fault status, TLB invalidation and its sync.
@@ -424,6 +435,26 @@ smmu_for_addr(struct arm_smmu_pkvm_smmu *smmus, size_t nr, u64 addr, u64 page)
 		    addr - smmus[i].base < (u64)smmus[i].nr_global * page)
 			return &smmus[i];
 	return NULL;
+}
+
+/*
+ * The groups a block makes invalid. Without stream matching, which every
+ * MMU-500 implements, that blocks nothing: none count, so no block holds.
+ */
+static inline u32 smmu_block_groups(u32 id0)
+{
+	return id0 & ARM_SMMU_ID0_SMS ? FIELD_GET(ARM_SMMU_ID0_NUMSMRG, id0) : 0;
+}
+
+/*
+ * Whether a block took, from its TLB sync, the number of groups, every
+ * group read back ORed together, and sCR0 read back: no group matches and
+ * unmatched streams fault. An SMMU that does not answer reads as zero.
+ */
+static inline bool smmu_block_held(int sync, u32 nr_smr, u32 smr_any, u32 scr0)
+{
+	return !sync && nr_smr && !(smr_any & ARM_SMMU_SMR_VALID) &&
+	       smmu_scr0_intact(scr0);
 }
 
 #endif /* __ARM_SMMU_HYP_H */

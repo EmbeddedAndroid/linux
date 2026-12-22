@@ -96,8 +96,22 @@ static int smmu_tlb_sync(struct arm_smmu_pkvm_smmu *smmu)
 	return smmu_tlb_sync_wait(smmu);
 }
 
+static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu);
 static bool smmu_intact(struct arm_smmu_pkvm_smmu *smmu);
 static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu);
+
+/*
+ * What a shadow change does to an instance: one whose confirmed block
+ * still holds is left alone, as no stream matches there, and is
+ * invalidated when next programmed.
+ */
+static enum smmu_flush_act smmu_inv_act(struct arm_smmu_pkvm_smmu *smmu)
+{
+	if (!smmu->armed && smmu->held &&
+	    smmu_scr0_intact(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0)))
+		return SMMU_FLUSH_NONE;
+	return SMMU_FLUSH_INVAL;
+}
 
 /*
  * The shadow changed. Called with host_mmu.lock held, it takes smmu_lock,
@@ -105,7 +119,9 @@ static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu);
  * non-hypervisor entry whatever its VMID, so also the combined entries of
  * the host banks nested on the shadow. Every instance invalidates and
  * starts its sync before the first sync is waited for, so the wait is the
- * slowest instance's. One that lost its state is programmed again instead.
+ * slowest instance's. One that lost its state or whose sync timed out is
+ * programmed again, or blocked, one after another, each with waits of its
+ * own; only a block that does not take fails the change.
  */
 static int smmu_tlb_inv_shadow(void)
 {
@@ -116,14 +132,17 @@ static int smmu_tlb_inv_shadow(void)
 	wmb();
 	hyp_spin_lock(&smmu_lock);
 	for_each_smmu(smmu) {
+		smmu->flush = smmu_inv_act(smmu);
+		if (smmu->flush != SMMU_FLUSH_INVAL)
+			continue;
 		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 		smmu_tlb_sync_start(smmu);
 	}
 	for_each_smmu(smmu) {
-		if (smmu_tlb_sync_wait(smmu))
-			ret = -ETIMEDOUT;
-		else if (!(smmu->armed && smmu_intact(smmu)) &&
-			 smmu_restore(smmu) == -EIO)
+		if (smmu->flush != SMMU_FLUSH_INVAL)
+			continue;
+		if ((smmu_tlb_sync_wait(smmu) || !(smmu->armed && smmu_intact(smmu))) &&
+		    smmu_restore(smmu) == -EIO)
 			ret = -EIO;
 	}
 	hyp_spin_unlock(&smmu_lock);
@@ -539,7 +558,7 @@ static bool smmu_shadow_ok(struct arm_smmu_pkvm_smmu *smmu)
  */
 static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 {
-	u32 g;
+	u32 g, scr0 = smmu_filter_scr0(smmu->scr0);
 	int ret;
 
 	/* The shadow and sCR0 alone can read back intact: trusted once done */
@@ -551,9 +570,10 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 		return -EBUSY;
 	/*
 	 * Unmatched streams fault and what the SMMU cached is gone before the
-	 * entries are rewritten.
+	 * entries are rewritten. Faults are reported once it is armed, so a
+	 * failed programming that ends in a block reports none.
 	 */
-	smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, smmu->scr0);
+	writel_relaxed(scr0 & ~SMMU_SCR0_REPORT, smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
 	ret = smmu_tlb_sync(smmu);
 	if (ret)
@@ -571,8 +591,36 @@ static int smmu_take_device(struct arm_smmu_pkvm_smmu *smmu)
 	/* Firmware may ignore the writes, as it may for the shadow bank */
 	if (!ret && !smmu_intact(smmu))
 		ret = -EIO;
+	if (!ret)
+		writel_relaxed(scr0, smmu->gr0 + ARM_SMMU_GR0_sCR0);
 	smmu->armed = !ret;
+	if (!ret)
+		smmu->held = false;
 	return ret;
+}
+
+/*
+ * Make every stream fault, so that nothing the host programs reaches
+ * memory. Returns whether the SMMU took it ("held").
+ */
+static bool smmu_block(struct arm_smmu_pkvm_smmu *smmu)
+{
+	u32 g, smr_any = 0;
+	u32 nr = smmu_block_groups(readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_ID0));
+	int sync;
+
+	smmu->armed = false;
+	writel_relaxed(ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_SMCFCFG,
+		       smmu->gr0 + ARM_SMMU_GR0_sCR0);
+	for (g = 0; g < nr; g++)
+		writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+	writel_relaxed(0, smmu->gr0 + ARM_SMMU_GR0_TLBIALLNSNH);
+	sync = smmu_tlb_sync(smmu);
+	for (g = 0; g < nr; g++)
+		smr_any |= readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_SMR(g));
+	smmu->held = smmu_block_held(sync, nr, smr_any,
+				     readl_relaxed(smmu->gr0 + ARM_SMMU_GR0_sCR0));
+	return smmu->held;
 }
 
 /*
@@ -586,12 +634,15 @@ static bool smmu_intact(struct arm_smmu_pkvm_smmu *smmu)
 }
 
 /*
- * An instance that lost its state (a reset, a power loss) is programmed
- * again from the host's copies. -EIO if it cannot be.
+ * An instance that lost its state (a reset, a power loss) or whose
+ * invalidation timed out is programmed again from the host's copies, or
+ * blocked if it cannot be. -EIO if the block did not take either.
  */
 static int smmu_restore(struct arm_smmu_pkvm_smmu *smmu)
 {
-	return smmu_take_device(smmu) ? -EIO : 0;
+	if (!smmu_take_device(smmu))
+		return 0;
+	return smmu_block(smmu) ? -EBUSY : -EIO;
 }
 
 /* Before a host access: whether it may go on */
