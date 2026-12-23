@@ -1,0 +1,196 @@
+DRAFT for review, 23 December 2026. Not sent to any list.
+
+[PATCH RFC v1.16 0/8] KVM: arm64: Add MMU-500 support for pKVM
+
+Removing a page from the host stage-2 does not stop DMA through an
+SMMU the host controls. Qualcomm Eliza, Lemans, Monaco and Nord boards
+use Arm MMU-500s (SMMUv2) for system devices, PCIe and the Adreno GPU.
+This RFC extends Mostafa Saleh's proposed pKVM IOMMU core [1] to the
+MMU-500.
+
+The MMU-500 selects translations through registers. EL2 takes the
+global register pages and the last context bank of each instance. It
+programs that bank with a shared stage-2 table mirroring host access
+permissions. A new enable callback lets EL2 populate the table before
+switching live streams such as display scanout.
+
+Linux retains direct access to its context bank pages. EL2 emulates
+aligned 32-bit accesses to GR0 and GR1, nests host stage-1 banks on
+its own bank and redirects bypass streams through it. Unmatched
+streams and requests to translate through a host stage-2 bank fault.
+Of sCR0, sACR and CBA2R only the fields arm-smmu sets reach the SMMU,
+and ID2 reports no wider addresses than the mirror translates. The
+series includes arm64 KUnit tests for the register rules.
+
+EL2 trusts the boot kernel, firmware and device tree at handover.
+After handover it must tolerate an untrusted host. The driver needs
+coherent walks, 4 KiB pages and a large enough kvm-arm.iommu_pgt_mem
+pool. It registers the available MMU-500s together or leaves them all
+to Linux: a master behind an MMU-500 the host programs can reach any
+memory, so taking only some would not isolate anything. Only one
+IOMMU driver can register; devices behind other IOMMUs remain outside
+this protection. If taking a later instance fails, the ones already
+taken get back the sCR0, stream match groups and bank attributes
+firmware left, with the shadow bank off, and pKVM fails to initialise.
+
+An always-on SMMU that lost its state is programmed again, or blocked
+if it cannot be (patch 6). On Adreno, EL2 reserves the pages at boot
+but defers programming until Linux accesses GR0 or GR1 with the GPU
+powered (patch 7, RFC only). The first arming reads the state
+firmware left and refuses the SMMU if a stream uses the shadow bank.
+Before runtime suspend, and when its probe fails after the first
+register access, a CLIENTPD write asks EL2 to block streams.
+
+EL2 does not control power or reset. After state loss the SMMU can
+bypass translation until it is reprogrammed. Firmware must hold off DMA
+until translation is restored and deny host writes to protected
+registers via SCM or the GPU command processor aperture. On Eliza, EL3
+rejected the sampled SCM register accesses [2], but the host could still
+change the aperture [3]. In next, arm-smmu's vote for the GPU SMMU's
+interconnect [7] is wired to the SMMUv2 Adreno ops, so an MMU-500 does
+not vote; with a separate fix, not posted yet, the host accesses that
+that arm it have the vote. EL2 cannot see the vote. GPU isolation
+across power loss and system suspend remains unresolved, which is why
+patch 7 is not for merging as is.
+
+Questions for review:
+1. Should the driver decline power-gated instances unless firmware
+   guarantees that translation is restored before DMA resumes?
+2. Should the core report incomplete DMA coverage to pKVM at
+   registration, and give drivers an explicit signal that every CPU
+   finalised before the host driver resets the SMMU? The stop_machine()
+   step of Fuad Tabba's ITS hardening series [11] may be that point.
+3. A shadow change starts TLBIALLNSNH and its sync on every instance,
+   then waits for each. The wider invalidate is deliberate: it also
+   drops the combined entries of host stage-1 banks nested on the
+   shadow bank. Would TLBIVMID of the shadow VMID be enough on MMU-500?
+   We have no test yet that shows a stale entry after a donation.
+
+The series is based on next-20261221 and depends on Mostafa Saleh's kvm-
+smmu-v9 [1], rebased on that tag [4]. Overlaps: patch 7 withholds the
+Adreno PRR callbacks while pKVM owns the SMMU, next to Abel Vesa's PRR
+restore patch [5]; whichever lands second keeps the ownership check on
+both paths. Lorenzo Pieralisi's IRQ -EPROBE_DEFER change in
+arm_smmu_device_probe [6] returns before the first register access, so
+it needs no park. Prakash Gupta's change [12] keeps the fault handlers
+off an unclocked SMMU and masks fault reporting in
+arm_smmu_runtime_suspend. With both, the park has to come after that
+masking, just before the vote and the clocks go off: an sCR0 write after
+the park would block the SMMU again without the read back that decides
+-EBUSY. Puranam V G Tejaswi's series programs the GPU SMMU aperture from
+the kernel when the secure world does not [8]; the reply there that
+firmware should own it [9] is the direction the aperture limit above
+assumes. Patch 8 adds a section to pkvm.rst beside the one Fuad Tabba's
+ITS hardening series adds [10]. That series also lets the host register
+MMIO for EL2 to take at finalisation [13], eight regions shared by all
+users. Patch 3 takes up to three ranges per SMMU itself: GR0 and GR1
+first, then the other global pages and the shadow bank, whose position
+follows from ID1 and, with the follow-on secure stream series, from the
+groups firmware left, both read at EL2. The power-gated GPU SMMU reads
+nothing at init and could use [13] as it is.
+
+Testing is not complete. State on 23 December 2026, all on
+next-20261221 with this series, the secure stream series and board
+patches that are for testing only, plus the interconnect fix on all
+but Nord:
+- Monaco: pKVM initialises [14], a normal and a protected VM run [15]
+  [16], the GPU SMMU goes through 20 power cycles [17] and s2idle
+  resumes. A forced suspend error after the park leaves the SMMU
+  programmed again [18]; without the new reset it stays blocked [19].
+- Nord: two boards pass every test [20] [21]. On a third one the first
+  of nine suspends under pKVM was refused with -EBUSY [22]; the cause
+  is not known.
+- Lemans: pKVM initialises [23], the VMs run and the GPU SMMU power
+  cycles pass, then s2idle does not resume [24]. The same kernel
+  resumes without pKVM [25]. Being debugged.
+- Eliza: no pKVM result for this version. The board hangs in the reboot
+  that should start pKVM [26]. Being debugged.
+- Every patch builds with W=1 and no new warnings, and the KUnit tests
+  pass.
+
+Changes in v1.16:
+- Patch 3: a bank that only does stage 2 keeps the CBAR firmware left,
+  as no stream reaches it.
+- Patch 7: when the interconnect vote cannot be dropped after a park,
+  runtime suspend programs the SMMU again before it fails. Shutdown
+  writes sCR0 only if the SMMU resumed.
+- Patch 8: the pool size checked at registration counts memory in pages
+  and 1 GiB of MMIO.
+- kvm-smmu-v9 18/25 on the tag: CFGI_STE with leaf 0 for a new L2
+  table is forwarded after the shadow L2 table is in place [4].
+
+Changes in v1.15:
+- Rebased on next-20261221, on kvm-smmu-v9 rebased on that tag [4].
+- Patch 7: with the interconnect votes [7] in the base, a probe error
+  after the first register access and arm_smmu_runtime_suspend park
+  the GPU SMMU before the vote is dropped.
+
+Changes in v1.14:
+- Patch 3: a map that finds a page of the range already mapped goes on
+  page by page, so the free pages before that one are mapped too.
+- Patch 5: the KUnit suite is named arm_smmu_pkvm, as the KUnit style
+  guide asks.
+- Patch 6: programming an SMMU writes sCR0 with global fault reporting
+  off and turns it on only once the programming completes, so one that
+  fails and ends in a block reports nothing either.
+- Patch 7: host reads of a refused GPU SMMU give zero also while it is
+  parked; the GPU SMMU is taken only with its power domain under genpd
+  (CONFIG_PM_GENERIC_DOMAINS_OF).
+- Patch 8: the refused, parked and blocked cases match the code;
+  memory given back to the host is only mapped, not removed; a block
+  that does not hold also ends an earlier one that held.
+
+Changes in v1.13:
+- Patch 3: a failed init gives the host back the pages it took.
+- Patch 6: a block counts as holding only with ID0.SMS set.
+- Patch 7: while parked, host reads and fault clears leave the GPU
+  SMMU parked, and sCR0 reads back CLIENTPD only if the block held;
+  otherwise runtime suspend returns -EBUSY and shutdown keeps the
+  clocks on. The probe error path frees the global fault interrupts
+  before the park.
+- Patch 8: the park, power and block rules match the code.
+
+Changes in v1.12:
+- New patch 6: the restore-or-block policy for an always-on SMMU that
+  lost its state, split out of the Adreno patch, which is now patch 7
+  and marked RFC only.
+- Patch 3: a shadow change starts the sync on every instance before
+  waiting for any; a failed later take unwinds the earlier ones; ID2
+  IAS and OAS are capped at the shadow's; S2TS is required.
+- Patch 7: a probe failure after the first register access blocks the
+  GPU SMMU; its reprogramming goes through the same ID checks as its
+  first one.
+- Patch 8: one list of firmware requirements; costs, restore and
+  init-failure text match the code.
+
+This series was prepared with help from AI coding assistants. Claude
+helped structure and review the patches, made the v1.11 to v1.16
+changes, ran the builds, KUnit and board tests and drafted this
+letter; Codex, Antigravity and Sashiko reviewed earlier revisions.
+
+[1] https://lore.kernel.org/all/20261015200903.2735565-1-smostafa@google.com/
+[2] https://lava.infra.foundries.io/scheduler/job/733155#L4414
+[3] https://lava.infra.foundries.io/scheduler/job/733155#L4525
+[4] https://github.com/EmbeddedAndroid/linux/tree/7872dfc92dabe9c4e9a4eeb9e1cddc02cf526646
+[5] https://lore.kernel.org/all/20261210-b4-drm-msm-a6xx-rsc-restore-hibernation-v2-1-8926bd171780@oss.qualcomm.com/
+[6] https://lore.kernel.org/all/20261130-acpi-static-table-irq-probe-defer-v2-7-7e854fe7aecd@kernel.org/
+[7] https://lore.kernel.org/all/20261201-smmu_interconnect_addition-v5-2-4d22c4b85e30@oss.qualcomm.com/
+[8] https://lore.kernel.org/all/20261118-adreno-scm-fallback-v1-4-e99cdbf3121d@oss.qualcomm.com/
+[9] https://lore.kernel.org/all/CAGptzHMSrh=wumzrxW+RszWw=6RPXPEd0BMfKSqrSBVrEP7tvg@mail.gmail.com/
+[10] https://lore.kernel.org/all/20261118151904.4099560-14-fuad.tabba@linux.dev/
+[11] https://lore.kernel.org/all/20261118151904.4099560-8-fuad.tabba@linux.dev/
+[12] https://lore.kernel.org/all/20260806-smmu-rpm-v4-1-8183d007331c@oss.qualcomm.com/
+[13] https://lore.kernel.org/all/20261118151904.4099560-3-fuad.tabba@linux.dev/
+[14] https://lava.infra.foundries.io/scheduler/job/742263#L2777
+[15] https://lava.infra.foundries.io/scheduler/job/742263#L3626
+[16] https://lava.infra.foundries.io/scheduler/job/742263#L3633
+[17] https://lava.infra.foundries.io/scheduler/job/742263#L4074
+[18] https://lava.infra.foundries.io/scheduler/job/742264#L4309
+[19] https://lava.infra.foundries.io/scheduler/job/742264#L5759
+[20] https://lava.infra.foundries.io/scheduler/job/742031
+[21] https://lava.infra.foundries.io/scheduler/job/742032
+[22] https://lava.infra.foundries.io/scheduler/job/742033#L7358
+[23] https://lava.infra.foundries.io/scheduler/job/742266#L3632
+[24] https://lava.infra.foundries.io/scheduler/job/742266#L5074
+[25] https://lava.infra.foundries.io/scheduler/job/742535#L1845
+[26] https://lava.infra.foundries.io/scheduler/job/742528

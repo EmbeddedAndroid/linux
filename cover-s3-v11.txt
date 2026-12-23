@@ -1,0 +1,116 @@
+DRAFT for review, 23 December 2026. Not sent to any list.
+
+[PATCH RFC v11 0/3] iommu/arm-smmu: reserve secure SIDs in pKVM
+
+On the Qualcomm Eliza EVK, OP-TEE programs the highest stream match
+groups and context banks of the system MMU-500 for its protected
+streams [1]. The pKVM MMU-500 driver [2] needs the last bank for its
+stage-2 table, so pKVM fails to initialise there [3].
+
+Questions for review:
+1. Should the device tree describe which streams carry protected
+   traffic (patch 1, a flag on a master with one "iommus" entry), or
+   should firmware hand the live reservations to EL2? No interface for
+   the second exists in OP-TEE, TF-A or the kernel today.
+2. Is a subnode per protected stream the right way to describe a
+   master with both kinds of stream, given that each device binding,
+   Iris's [4] included, would have to allow those subnodes?
+3. Should the generic property live in dt-schema's iommu consumer
+   schema? Patch 1 carries a schema as a proposal only; no DTS uses it.
+
+The registers cannot answer this alone: a valid group at boot may be
+the secure world's or a bootloader leftover the host must take over.
+The SMMUv2 secure partition does not help on this SoC either: with
+OP-TEE setting sCR1.NSNUMSMRGO and NSNUMCBO so that group 191 and bank
+111 were secure, the display stream took a non-secure global fault
+instead of matching its secure group (measured on the Eliza EVK, not
+in a public job).
+
+The mark describes the stream; it does not mean firmware programmed
+it. A marked stream that one valid group matches keeps that group:
+such groups must be the top ones and translate through enabled stage-2
+banks at the top, which streams may share. EL2 takes the bank below
+them with a VMID they do not use and denies the host the reserved
+pages. Host stream matches that could match a marked stream are made
+invalid, on the ID bits ID0.NUMSIDB implements. A marked stream that
+firmware did not program keeps no group and faults, the kernel names
+its master, and pKVM still initialises, so one device tree works with
+and without a content protection firmware.
+
+The power-gated GPU SMMU loses its registers at each power-off. A
+marked stream there takes one top group and one top bank, hidden from
+the host, and EL2 makes that group invalid each time it programs the
+SMMU after a power-up, so the stream faults until the secure world
+programs it again. Before v7 such a mark left every MMU-500 to the
+host. On Eliza, OP-TEE programs that group again after each GPU
+power-up, after Linux has reset the SMMU, so EL2 does not save and
+restore it; the reply on the GPU SMMU aperture [5] points the same
+way, with firmware owning what the secure GPU uses. Protected GPU
+rendering under pKVM has not been tested yet. Firmware must use an
+8-bit VMID other than 255 for that bank and leave the reserved groups
+writable to EL2.
+
+When it programs or blocks an SMMU, EL2 compares each kept group's
+SMR, S2CR and bank CBAR with the values at init, and checks that the
+bank translates. A changed group is made invalid and must read back
+so. Firmware stays responsible for the secure tables. If Linux drives
+the SMMU, nothing enforces the reservation and drivers must withhold
+secure sessions.
+
+The three patches [6] apply on top of the MMU-500 RFC v1.16 [2], which
+is based on next-20261221 and depends on the pKVM SMMUv3 v9 series [7]
+rebased on that tag. With patch 3 the KUnit
+suite has 31 cases.
+
+Testing is not complete. The boards run this series together with the
+RFC, so the state per board is the one in its cover letter [8]. No
+board has shown protected video under pKVM on this version yet. KUnit
+passes 31 of 31 cases, on Nord also under pKVM [9].
+
+Changes in v11:
+- Rebased on RFC v1.16; no change in the three patches.
+
+Changes in v10:
+- Rebased with the RFC on next-20261221.
+
+Changes in v9:
+- Binding example: the comment and status lines are gone, as the
+  binding holds no rule for an operating system.
+- pkvm.rst: the VMID16 rule for kept banks, the GPU SMMU bank count,
+  overlapping host groups on the GPU SMMU and what a failed init gives
+  back match the code.
+
+Changes in v8:
+- A valid group that overlaps a mark on the implemented ID bits
+  without matching it exactly fails pKVM; the kept-group bound counts
+  the groups actually kept.
+- The warnings for marked streams firmware did not program come after
+  registration, one mapping per instance, none without ID0.SMS.
+- Binding: only the platform fact stays; the rule that no OS driver
+  uses those streams is in pkvm.rst.
+
+Changes in v7:
+- A marked stream firmware did not program no longer fails pKVM.
+- A mark on the power-gated GPU SMMU reserves a top group and bank
+  instead of leaving every MMU-500 to the host.
+- Secure groups are checked after sCR0 makes unmatched streams fault,
+  in take and block; marks that overlap are refused at EL1; mask bits
+  wider than NUMSIDB are refused.
+- Binding: the iommu.txt hunk is dropped; protected traffic is defined;
+  the example's secure subnodes are disabled.
+
+This series was prepared with help from AI coding assistants. Claude
+helped implement and review the patches and KUnit tests, made the v5
+to v11 changes, ran the builds, schema checks and board tests and
+drafted this letter; Codex, Antigravity and Sashiko reviewed earlier
+revisions.
+
+[1] https://lava.infra.foundries.io/scheduler/job/740909#L563
+[2] https://github.com/EmbeddedAndroid/linux/tree/0b47f1c1ca1b14bb2c320362a6564ca980a006a3
+[3] https://lava.infra.foundries.io/scheduler/job/733156#L2985
+[4] https://lore.kernel.org/all/20261120-vpu_iommu_iova_handling-v7-1-25a771235a7f@oss.qualcomm.com/
+[5] https://lore.kernel.org/all/CAGptzHMSrh=wumzrxW+RszWw=6RPXPEd0BMfKSqrSBVrEP7tvg@mail.gmail.com/
+[6] https://github.com/EmbeddedAndroid/linux/tree/ec94aa9bc04e69df9db54f927a5e99bb3f4383cc
+[7] https://lore.kernel.org/all/20261015200903.2735565-1-smostafa@google.com/
+[8] https://github.com/EmbeddedAndroid/linux/blob/pkvm-mmu500-covers/cover-rfc-v1.16.txt
+[9] https://lava.infra.foundries.io/scheduler/job/742032#L5393
