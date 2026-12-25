@@ -466,13 +466,12 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 
 	/*
 	 * Qualcomm SMMU-500 has an issue with TLBIVA/TLBIVAL where only
-	 * the base-page-size entry at the base IOVA is invalidated. Force
-	 * the minimum page granule on affected SoCs to ensure the full range
-	 * is covered.
+	 * the base-page-size entry at the base IOVA is invalidated. Drop
+	 * blocks by ASID on affected SoCs to ensure the full range is covered.
 	 */
 	if (of_device_compatible_match(smmu->dev->of_node,
 				       qcom_smmu_500_tlbival_errata))
-		smmu_domain->cfg.force_min_tlbival_granule = true;
+		smmu_domain->cfg.tlbival_page_only = true;
 
 	client_match = qsmmu->data->client_match;
 
