@@ -1,0 +1,70 @@
+[PATCH RFC 0/8] KVM: arm64: Add MMU-500 support for pKVM
+
+pKVM lets Linux run virtual machines whose memory the host kernel cannot
+read, using a small hypervisor that is part of the kernel itself. I
+would like to bring that to Qualcomm SoCs, so that they have an upstream
+hypervisor that anyone can build and review.
+
+One piece is missing. pKVM keeps the host's CPUs out of protected
+memory, but the host can still tell a device to read or write it by DMA.
+To close that gap the hypervisor has to control the IOMMU. Mostafa
+Saleh's series [1] does this for SMMUv3. Many Qualcomm SoCs use the
+older Arm MMU-500, an SMMUv2 design, and this RFC extends his work to
+it.
+
+Virtual machines are the first user but not the only one I have in mind.
+Secure video and camera also need buffers that Linux can pass around but
+not read. I have a follow-on series for that and am happy to post it as
+an RFC as well if there is interest.
+
+The hypervisor takes over the registers that decide how each device is
+translated and emulates them for Linux. It keeps one context bank of
+each SMMU for itself, with a stage-2 table that mirrors what the host
+may access, and sends the DMA that Linux sets up through that table too.
+Linux keeps using arm-smmu and its own page tables.
+
+The GPU is not solved yet. Its SMMU loses its registers whenever the GPU
+powers off, and the hypervisor cannot see that happen. Patch 7 is
+therefore only here for discussion. Patch 8 documents this and the other
+limits.
+
+Other vendors use the MMU-500 too, NXP and NVIDIA among them. Most of
+this series is not specific to Qualcomm, but I have only tested it on
+Qualcomm boards, and other SoCs will need some more work. Help with that
+is very welcome.
+
+Questions for review:
+1. Should the driver refuse an SMMU that can lose power, unless firmware
+   guarantees that no DMA runs before it is restored?
+2. How should a driver learn that every CPU has the host stage-2 in
+   place before Linux resets the SMMU? Patch 4 relies on initcall order
+   today. The stop_machine() step in Fuad Tabba's series [2] may be a
+   better point.
+3. When a page is taken from the host I invalidate with TLBIALLNSNH on
+   every SMMU in use. Would TLBIVMID be enough on the MMU-500?
+4. For the Qualcomm GPU maintainers, I would like to restore the GPU
+   SMMU's sCR0 through an SCM call before its DMA resumes, which needs a
+   TF-A change. Would you take that, or should the GPU's own power
+   sequence do it?
+5. Erratum 1047329 affects nested translation while the prefetcher is
+   on. Should the hypervisor apply the IPA2PA_CEN workaround that Robin
+   Murphy named [3], or leave that to the host?
+
+The series is based on next-20261221 with Mostafa's v9 rebased onto it
+[4]. Patch 7 also needs Bibek Kumar Patro's interconnect fix [5].
+
+I tested it on Nord [6], Lemans [7] and Monaco [8] with public firmware.
+pKVM takes over every MMU-500 there, and a normal and a protected VM
+run. Suspend to idle works as without pKVM. CPU hotplug is not tested.
+The boards ran with a few more patches, listed below the cut in patch 8.
+
+This series was prepared with help from an AI coding assistant (Claude).
+
+[1] https://lore.kernel.org/all/20261015200903.2735565-1-smostafa@google.com/
+[2] https://lore.kernel.org/all/20261118151904.4099560-8-fuad.tabba@linux.dev/
+[3] https://lore.kernel.org/all/f9a4ead4-b109-4c70-a08d-2e86cfb3fe11@arm.com/
+[4] https://github.com/EmbeddedAndroid/linux/tree/7872dfc92dabe9c4e9a4eeb9e1cddc02cf526646
+[5] https://lore.kernel.org/all/20261223-b4-smmu-interconnect-fix-v1-1-af3def29c8c7@oss.qualcomm.com/
+[6] https://lava.infra.foundries.io/scheduler/job/752724#L6533
+[7] https://lava.infra.foundries.io/scheduler/job/752437#L5402
+[8] https://lava.infra.foundries.io/scheduler/job/752761#L5258
